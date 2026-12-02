@@ -181,7 +181,9 @@ async function getMacroEvents(now: number): Promise<EventInput[]> {
   });
 }
 
-export function hasVerifiedCatalyst(events: VerifiedEvent[], symbol: string, at: number): boolean {
+export type CatalystEvidence = Pick<VerifiedEvent, 'symbol' | 'publishedAt' | 'firstSeenAt'>;
+
+export function hasVerifiedCatalyst(events: readonly CatalystEvidence[], symbol: string, at: number): boolean {
   return events.some(event => event.symbol === symbol && event.firstSeenAt.getTime() <= at && isRecent(event.publishedAt, at));
 }
 
