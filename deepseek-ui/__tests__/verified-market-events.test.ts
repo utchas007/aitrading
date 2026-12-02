@@ -12,8 +12,9 @@ vi.mock('../lib/db', () => ({
 
 afterEach(() => vi.unstubAllGlobals());
 
-it('archives a dated issuer filing and an official macro release with their source links', async () => {
+it('archives official events and distinguishes releases that reuse a BLS URL', async () => {
   const publishedAt = new Date(Date.now() - 60_000);
+  const previousRelease = new Date(publishedAt.getTime() - 3_600_000);
   const records: VerifiedEvent[] = [];
   upsert.mockImplementation(({ create }) => {
     if (!records.some(event => event.id === create.id)) records.push(create);
@@ -36,6 +37,13 @@ it('archives a dated issuer filing and an official macro release with their sour
         <title>Monetary policy statement</title><link>https://www.federalreserve.gov/newsevents/release.htm</link>
         <pubDate>${publishedAt.toUTCString()}</pubDate>
       </item></channel></rss>`);
+    if (url.includes('/feed/cpi.rss')) return new Response(`
+      <rss><channel>${[publishedAt, previousRelease].map((date, i) => `
+        <item>
+          <title>CPI release ${i + 1}</title><link>https://www.bls.gov/news.release/cpi.nr0.htm</link>
+          <pubDate>${date.toUTCString()}</pubDate>
+        </item>`).join('')}
+      </channel></rss>`);
     return new Response(null, { status: 503 });
   }));
 
@@ -47,7 +55,10 @@ it('archives a dated issuer filing and an official macro release with their sour
     }),
     expect.objectContaining({ symbol: null, source: 'Federal Reserve' }),
   ]));
-  expect(events).toHaveLength(2);
+  expect(events).toHaveLength(4);
+  const cpi = events.filter(event => event.kind === 'inflation');
+  expect(cpi).toHaveLength(2);
+  expect(cpi[0].id).not.toBe(cpi[1].id);
   expect(eventNewsInput(events)[0]).toHaveProperty('link', events[0].url);
   expect(upsert.mock.calls.every(([args]) => Object.keys(args.update).length === 0)).toBe(true);
 });

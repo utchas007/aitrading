@@ -61,7 +61,7 @@ export function SignalReviewPanel({ reviews, pauseReason, autoExecute }: {
                     <h3 className="font-medium">Official events</h3>
                     <ul className="mt-2 space-y-2">
                       {review.sources.map(event => (
-                        <li key={event.url}>
+                        <li key={`${event.url}-${event.publishedAt}`}>
                           <a href={event.url} target="_blank" rel="noopener noreferrer" className="text-sky-300 underline underline-offset-2">
                             {event.title}
                           </a>

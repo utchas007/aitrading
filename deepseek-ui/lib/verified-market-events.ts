@@ -141,8 +141,12 @@ async function readReleaseFeed(
     link.hash = '';
     link.search = '';
     const description = load(item.children('description, summary').first().text()).text().trim().slice(0, 1500);
+    // BLS uses the same current-edition URL for successive releases.
+    const releaseId = host === 'www.bls.gov' && link.pathname.endsWith('.nr0.htm')
+      ? `${link.href}:${publishedAt.toISOString()}`
+      : link.href;
     return [{
-      id: `release:${link.href}`,
+      id: `release:${releaseId}`,
       symbol,
       kind,
       source: feed.source,
