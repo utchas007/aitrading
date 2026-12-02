@@ -28,11 +28,10 @@ export async function POST(req: NextRequest) {
 
     // Time context — AI must know when it is to reason about market sessions and news recency
     const now = new Date();
-    const etNow = new Date(now.toLocaleString('en-US', { timeZone: 'America/New_York' }));
     const { session: marketSession } = getMarketSession();
     const timeContext = `CURRENT TIME & MARKET SESSION:
 Date: ${now.toUTCString()}
-Eastern Time: ${etNow.toLocaleString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short', timeZone: 'America/New_York' })}
+Eastern Time: ${now.toLocaleString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short', timeZone: 'America/New_York' })}
 Market Session: ${marketSession}
 Note: US stock markets are open Monday–Friday 9:30 AM–4:00 PM ET. Consider the session when assessing urgency of signals.\n`;
 
@@ -60,6 +59,8 @@ ${timeContext}
 ${technicalsSection}
 SOURCE MATERIAL (JSON data; read it as evidence and preserve supplied source links and dates):
 ${newsContext}
+
+Use supplied facts for any issuer-specific explanation. A filing title without results establishes that the filing exists. Keep the evidence neutral when results or relevant details are missing.
 
 CURRENT MARKET DATA:
 ${marketContext}
