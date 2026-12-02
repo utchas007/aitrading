@@ -18,11 +18,11 @@ import {
   getMarketSentiment, calculateEnhancedIndicators, calculatePositionSize,
   type SentimentSummary,
 } from '../market-intelligence';
-import { getWorldMonitorSummary, getMarketContextForAI } from '../worldmonitor-data';
+import { eventNewsInput, getVerifiedMarketEvents, hasVerifiedCatalyst } from '../verified-market-events';
+import { confirmsMacdMomentum, scoreEntrySetup } from './entry-score';
 import { logActivity } from '../activity-logger';
 import { createLogger } from '../logger';
 import {
-  TECHNICAL_WEIGHT, AI_WEIGHT, AI_ONLY_MIN_CONFIDENCE, AGREEMENT_CONFIDENCE_BOOST,
   VOLUME_CONFIRMATION_RATIO, BB_BELOW_RSI_MAX, BB_ABOVE_RSI_MIN,
   ELEVATED_VIX_MACD_THRESHOLD, BEARISH_SENTIMENT_CONFIDENCE_PENALTY,
 } from '../constants';
@@ -121,7 +121,6 @@ async function getAISentimentAnalysis(
   news: unknown[],
   marketData: unknown,
   technicals: unknown,
-  worldContext: string | undefined,
   analyzeUrl: string,
 ): Promise<{ sentiment: string; signal: string; confidence: number; keyFactors?: string[]; recommendation?: string } | null> {
   try {
@@ -134,8 +133,7 @@ async function getAISentimentAnalysis(
         news: (news as unknown[]).slice(0, 10),
         marketData,
         assetType: isStock ? 'stock' : 'crypto',
-        technicals: technicals ?? null,
-        worldContext: worldContext ?? null,
+        technicals,
       }),
     });
     if (!response.ok) return null;
@@ -144,18 +142,6 @@ async function getAISentimentAnalysis(
   } catch {
     log.warn('AI sentiment analysis not available', { pair });
     return null;
-  }
-}
-
-/** Fetch World Monitor news — returns empty array on failure */
-async function fetchWorldMonitorNews(worldMonitorUrl: string): Promise<unknown[]> {
-  try {
-    const response = await fetch(`${worldMonitorUrl}/api/worldmonitor/news`);
-    if (!response.ok) return [];
-    const data = await response.json();
-    return (data.news as unknown[]) || [];
-  } catch {
-    return [];
   }
 }
 
@@ -198,7 +184,6 @@ export function generateReasoning(
  */
 export async function generateSignal(opts: GenerateSignalOptions): Promise<TradeSignal> {
   const { pair, marketData, availableCash, stopLossPercent, takeProfitPercent, analyzeUrl } = opts;
-  const worldMonitorUrl = process.env.WORLDMONITOR_URL || 'http://localhost:3000';
 
   const priceData = await getHistoricalPrices(pair, 1440);
 
@@ -214,7 +199,8 @@ export async function generateSignal(opts: GenerateSignalOptions): Promise<Trade
   const technicalSignals = analyzeTechnicalIndicators(priceData);
   const currentPrice = priceData[priceData.length - 1].close;
 
-  const news = await fetchWorldMonitorNews(worldMonitorUrl);
+  const verifiedEvents = await getVerifiedMarketEvents(pair);
+  const news = hasVerifiedCatalyst(verifiedEvents, pair, Date.now()) ? eventNewsInput(verifiedEvents) : [];
 
   const technicalsForAI = {
     rsi:           technicalSignals.rsi,
@@ -229,29 +215,7 @@ export async function generateSignal(opts: GenerateSignalOptions): Promise<Trade
         : '0.00',
   };
 
-  // World Monitor context (optional — non-fatal)
-  let worldContext: string | undefined;
-  let worldMonitorData: Awaited<ReturnType<typeof getWorldMonitorSummary>> | null = null;
-  try {
-    worldMonitorData = await getWorldMonitorSummary();
-    worldContext = await getMarketContextForAI();
-    if (worldMonitorData.geopoliticalRisk.level !== 'low') {
-      logActivity.warning(
-        `🌍 Geopolitical Risk: ${worldMonitorData.geopoliticalRisk.level.toUpperCase()} ` +
-        `(${worldMonitorData.geopoliticalRisk.score}/100) | ${worldMonitorData.geopoliticalRisk.marketImpact}`,
-      );
-    }
-    const oil = worldMonitorData.commodities.find((c) => c.name.includes('Oil'));
-    if (oil && Math.abs(oil.changePercent) > 2) {
-      logActivity.info(
-        `🛢️ Oil ${oil.changePercent > 0 ? 'up' : 'down'} ${Math.abs(oil.changePercent).toFixed(1)}% - may impact energy sector`,
-      );
-    }
-  } catch {
-    // non-fatal
-  }
-
-  const aiAnalysis = await getAISentimentAnalysis(pair, news, marketData, technicalsForAI, worldContext, analyzeUrl);
+  const aiAnalysis = news.length ? await getAISentimentAnalysis(pair, news, marketData, technicalsForAI, analyzeUrl) : null;
   if (aiAnalysis) {
     logActivity.info(`🤖 AI Sentiment for ${pair}: ${aiAnalysis.sentiment} | Signal: ${aiAnalysis.signal} | Confidence: ${aiAnalysis.confidence}%`);
   }
@@ -292,29 +256,8 @@ export async function generateSignal(opts: GenerateSignalOptions): Promise<Trade
   }
 
   // ── Determine action ──────────────────────────────────────────────────────
-  let action: 'buy' | 'sell' | 'hold' = 'hold';
-  let confidence = technicalSignals.confidence;
-
-  if (aiAnalysis) {
-    const aiScore = aiAnalysis.signal === 'BUY' ? aiAnalysis.confidence : aiAnalysis.signal === 'SELL' ? 100 - aiAnalysis.confidence : 50;
-    confidence = Math.round((technicalSignals.confidence * TECHNICAL_WEIGHT) + (aiScore * AI_WEIGHT));
-
-    if (technicalSignals.overallSignal === 'strong_buy' || technicalSignals.overallSignal === 'buy') {
-      if (aiAnalysis.signal === 'BUY') { action = 'buy'; confidence = Math.min(confidence + AGREEMENT_CONFIDENCE_BOOST, 100); }
-      else if (aiAnalysis.signal === 'SELL') { action = 'hold'; confidence = 50; }
-      else { action = 'buy'; }
-    } else if (technicalSignals.overallSignal === 'strong_sell' || technicalSignals.overallSignal === 'sell') {
-      if (aiAnalysis.signal === 'SELL') { action = 'sell'; confidence = Math.min(confidence + AGREEMENT_CONFIDENCE_BOOST, 100); }
-      else if (aiAnalysis.signal === 'BUY') { action = 'hold'; confidence = 50; }
-      else { action = 'sell'; }
-    } else {
-      if (aiAnalysis.signal === 'BUY'  && aiAnalysis.confidence >= AI_ONLY_MIN_CONFIDENCE) action = 'buy';
-      if (aiAnalysis.signal === 'SELL' && aiAnalysis.confidence >= AI_ONLY_MIN_CONFIDENCE) action = 'sell';
-    }
-  } else {
-    if (technicalSignals.overallSignal === 'strong_buy'  || technicalSignals.overallSignal === 'buy')  action = 'buy';
-    if (technicalSignals.overallSignal === 'strong_sell' || technicalSignals.overallSignal === 'sell') action = 'sell';
-  }
+  const setup = scoreEntrySetup(technicalSignals, aiAnalysis);
+  let { action, confidence } = setup;
 
   // SPY downtrend: block BUY
   if (action === 'buy' && marketSentiment?.spyTrend.trend === 'downtrend') {
@@ -347,8 +290,8 @@ export async function generateSignal(opts: GenerateSignalOptions): Promise<Trade
   }
 
   // Micro-filter: VIX + MACD
-  if (action !== 'hold' && (marketSentiment?.vix.value ?? 0) > ELEVATED_VIX_MACD_THRESHOLD && technicalSignals.macd.histogram <= 0) {
-    logActivity.warning(`${pair}: Elevated VIX + MACD histogram ≤ 0 — no momentum. HOLD.`);
+  if (action !== 'hold' && (marketSentiment?.vix.value ?? 0) > ELEVATED_VIX_MACD_THRESHOLD && !confirmsMacdMomentum(action, technicalSignals.macd.histogram)) {
+    logActivity.warning(`${pair}: MACD momentum is unconfirmed during elevated volatility. HOLD.`);
     action = 'hold';
   }
 
@@ -382,7 +325,7 @@ export async function generateSignal(opts: GenerateSignalOptions): Promise<Trade
     stopLoss,
     takeProfit,
     positionSize,
-    reasoning:        generateReasoning(technicalSignals, aiAnalysis),
+    reasoning:        [setup.reason, generateReasoning(technicalSignals, aiAnalysis)].filter(Boolean).join(' | '),
     technicalSignals,
     timestamp:        Date.now(),
     marketSentiment,

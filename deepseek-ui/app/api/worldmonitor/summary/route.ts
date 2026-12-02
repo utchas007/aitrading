@@ -21,7 +21,7 @@ export async function GET(req: NextRequest) {
   return withCorrelation(req, async () => {
     try {
       const summary = await getWorldMonitorSummary();
-      const aiContext = await getMarketContextForAI();
+      const aiContext = await getMarketContextForAI(summary);
 
       return NextResponse.json({
         success: true,

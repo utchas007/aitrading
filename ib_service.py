@@ -503,6 +503,8 @@ async def get_ticker(
         "volume":    _safe(ticker.volume),
         "halted":    _safe(ticker.halted),
         "timestamp": datetime.utcnow().isoformat(),
+        "quote_timestamp": ticker.time.isoformat() if ticker.time is not None else None,
+        "market_data_type": ticker.marketDataType if ticker.time is not None else None,
     }
 
 

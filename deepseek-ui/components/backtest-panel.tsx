@@ -7,6 +7,7 @@ import {
   ResponsiveContainer, ReferenceLine, Cell,
 } from 'recharts';
 import type { BacktestResult, BacktestTrade } from '@/lib/backtest';
+import type { EventReplayResult } from '@/lib/event-replay';
 
 // ─── Theme ────────────────────────────────────────────────────────────────────
 const GREEN  = '#00ff9f';
@@ -120,10 +121,11 @@ export default function BacktestPanel() {
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState<string | null>(null);
   const [result, setResult]   = useState<BacktestResult | null>(null);
+  const [comparison, setComparison] = useState<EventReplayResult | null>(null);
 
   const set = (key: keyof FormState) => (v: string) => setForm(f => ({ ...f, [key]: v }));
 
-  async function runBacktest() {
+  async function runBacktest(compareEvents = false) {
     setLoading(true);
     setError(null);
     try {
@@ -131,6 +133,7 @@ export default function BacktestPanel() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          ...(compareEvents ? { mode: 'verified-event-comparison', allocation: parseFloat(form.riskPerTrade) / 100 } : {}),
           symbol:                    form.symbol.trim().toUpperCase(),
           startDate:                 form.startDate,
           endDate:                   form.endDate,
@@ -146,7 +149,8 @@ export default function BacktestPanel() {
       });
       const data = await res.json();
       if (!data.success) throw new Error(data.error ?? 'Backtest failed');
-      setResult(data);
+      setResult(compareEvents ? null : data);
+      setComparison(compareEvents ? data.comparison : null);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -187,9 +191,9 @@ export default function BacktestPanel() {
             <Field label="Trail Activate"  value={form.trailingActivationPercent} onChange={set('trailingActivationPercent')} suffix="%" />
             <Field label="Trail Distance"  value={form.trailingStopPercent}       onChange={set('trailingStopPercent')} suffix="%" />
           </div>
-          <div style={{ marginTop: 16, display: 'flex', alignItems: 'center', gap: 12 }}>
+          <div style={{ marginTop: 16, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
             <button
-              onClick={runBacktest}
+              onClick={() => runBacktest()}
               disabled={loading}
               style={{
                 background: loading ? '#1a1a2e' : GREEN,
@@ -201,6 +205,13 @@ export default function BacktestPanel() {
             >
               {loading ? '⏳ Running...' : '▶ Run Backtest'}
             </button>
+            <button
+              onClick={() => runBacktest(true)}
+              disabled={loading}
+              className="rounded-lg border border-slate-700 px-4 py-2.5 text-sm font-semibold text-sky-300 disabled:opacity-50"
+            >
+              Compare verified events
+            </button>
             {error && <span style={{ color: RED, fontSize: 13 }}>⚠ {error}</span>}
             {result && !loading && (
               <span style={{ color: DIM, fontSize: 12 }}>
@@ -209,6 +220,47 @@ export default function BacktestPanel() {
             )}
           </div>
         </div>
+
+        {comparison && (
+          <section aria-label="Verified event comparison" className="mb-6 rounded-xl border border-slate-800 bg-slate-950 p-5">
+            <h2 className="text-lg font-semibold">{comparison.symbol} event comparison</h2>
+            <p className="mt-1 text-sm text-slate-400">
+              {comparison.sessionsWithCatalyst} of {comparison.evaluatedSessions} sessions had a verified issuer event by midnight UTC on the session date.
+            </p>
+            <p className="mt-1 text-sm text-slate-400">
+              Same-session open to close · {comparison.commissionBps} bps commission and {comparison.slippageBps} bps slippage per fill
+            </p>
+            {comparison.sessionsWithCatalyst === 0 && (
+              <p className="mt-2 text-sm text-amber-300">The selected dates have no archived issuer events available at the replay cutoff.</p>
+            )}
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full min-w-96 text-left text-sm">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-300">
+                    <th scope="col" className="py-2">Metric</th>
+                    <th scope="col" className="px-3 py-2">Technical baseline</th>
+                    <th scope="col" className="px-3 py-2">Verified issuer event required</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[
+                    ['Trades', comparison.baseline.trades, comparison.withVerifiedEvent.trades],
+                    ['Net P&L', fmt$(comparison.baseline.netPnl), fmt$(comparison.withVerifiedEvent.netPnl)],
+                    ['Net return', fmtPct(comparison.baseline.returnPercent), fmtPct(comparison.withVerifiedEvent.returnPercent)],
+                    ['Max drawdown', fmtPct(-comparison.baseline.maxDrawdownPercent), fmtPct(-comparison.withVerifiedEvent.maxDrawdownPercent)],
+                    ['Estimated costs', fmt$(comparison.baseline.estimatedCosts), fmt$(comparison.withVerifiedEvent.estimatedCosts)],
+                  ].map(([label, baseline, withVerifiedEvent]) => (
+                    <tr key={label} className="border-b border-slate-900">
+                      <th scope="row" className="py-2 font-medium text-slate-300">{label}</th>
+                      <td className="px-3 py-2 tabular-nums">{baseline}</td>
+                      <td className="px-3 py-2 tabular-nums">{withVerifiedEvent}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
 
         {/* Results */}
         {result && m && (

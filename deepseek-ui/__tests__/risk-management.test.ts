@@ -169,6 +169,7 @@ describe("validateTrade", () => {
 
 describe("shouldClosePosition (BUY)", () => {
   const rm = new RiskManager();
+  const trailingRisk = new RiskManager({ trailingActivationPercent: 0.15, trailingStopPercent: 0.10 });
 
   it("closes on stop loss", () => {
     const result = rm.shouldClosePosition(makeBuyPosition({ currentPrice: 94, stopLoss: 95 }));
@@ -196,7 +197,7 @@ describe("shouldClosePosition (BUY)", () => {
       stopLoss: 90,
       takeProfit: 300,   // targetProfitPercent=200% → 14% << 66% of 200% → no partial profit
     });
-    expect(rm.shouldClosePosition(pos).shouldClose).toBe(false);
+    expect(trailingRisk.shouldClosePosition(pos).shouldClose).toBe(false);
   });
 
   it("triggers trailing stop when profit >= 15% and price drops below trailing threshold", () => {
@@ -208,7 +209,7 @@ describe("shouldClosePosition (BUY)", () => {
       stopLoss: 90,
       takeProfit: 300, // far away — no partial profit (16% << 66% of 200%)
     });
-    const result = rm.shouldClosePosition(pos);
+    const result = trailingRisk.shouldClosePosition(pos);
     expect(result.shouldClose).toBe(true);
     expect(result.reason).toBe("trailing-stop");
   });

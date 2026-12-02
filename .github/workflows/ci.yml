@@ -15,6 +15,9 @@ jobs:
       run:
         working-directory: deepseek-ui
 
+    env:
+      DATABASE_URL: "postgresql://ci:ci@localhost:5432/ci_db"
+
     steps:
       - uses: actions/checkout@v4
 
@@ -29,6 +32,9 @@ jobs:
 
       - name: ESLint
         run: npm run lint
+
+      - name: Generate Prisma client
+        run: npx prisma generate
 
       - name: TypeScript type check
         run: npx tsc --noEmit

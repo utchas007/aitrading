@@ -3,21 +3,24 @@
  * External services (IB, Ollama, World Monitor) are mocked so tests run offline.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 // ─── Mock external dependencies ───────────────────────────────────────────────
 // These modules hit real services and must be stubbed for unit tests.
 
+const { getTicker, placeBracketOrder } = vi.hoisted(() => ({
+  getTicker: vi.fn(),
+  placeBracketOrder: vi.fn(),
+}));
+
 vi.mock('../lib/ib-client', () => ({
   createIBClient: vi.fn(() => ({
     getHealth:    vi.fn().mockResolvedValue({ connected: true }),
-    getTicker:    vi.fn().mockResolvedValue({ last: 150, close: 150, volume: 1_000_000 }),
+    getTicker,
     getBalance:   vi.fn().mockResolvedValue({ AvailableFunds_USD: '50000' }),
     getPositions: vi.fn().mockResolvedValue([]),
     placeOrder:   vi.fn().mockResolvedValue({ commission: 1.5 }),
-    placeBracketOrder: vi.fn().mockResolvedValue({
-      parent_order_id: 123, stop_loss_order_id: 124, take_profit_order_id: 125,
-    }),
+    placeBracketOrder,
   })),
 }));
 
@@ -65,6 +68,11 @@ vi.mock('../lib/worldmonitor-data', () => ({
   getMarketContextForAI: vi.fn().mockResolvedValue('No global context available.'),
 }));
 
+vi.mock('../lib/verified-market-events', async importOriginal => ({
+  ...await importOriginal<typeof import('../lib/verified-market-events')>(),
+  getVerifiedMarketEvents: vi.fn().mockResolvedValue([]),
+}));
+
 vi.mock('../lib/notify', () => ({
   saveNotification: vi.fn(),
 }));
@@ -87,6 +95,8 @@ vi.mock('../lib/db', () => ({
     trade:            { create: vi.fn().mockResolvedValue({ id: 1 }), findMany: vi.fn().mockResolvedValue([]), update: vi.fn() },
     tradingSignal:    { create: vi.fn().mockResolvedValue({ id: 1 }) },
     priceCandle:      { upsert: vi.fn() },
+    activityLog:      { create: vi.fn() },
+    botCache:         { findUnique: vi.fn(), upsert: vi.fn() },
   },
   default: {
     trade:            { create: vi.fn().mockResolvedValue({ id: 1 }), findMany: vi.fn().mockResolvedValue([]), update: vi.fn() },
@@ -107,8 +117,7 @@ vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
   }),
 }));
 
-import { TradingEngine, createTradingEngine } from '../lib/trading-engine';
-import { getMarketSession } from '../lib/market-hours';
+import { createTradingEngine } from '../lib/trading-engine';
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
@@ -176,4 +185,36 @@ describe('TradingEngine — generateSignal', () => {
       expect(signal.takeProfit).toBeGreaterThan(signal.entryPrice);
     }
   });
+});
+
+it('records a delayed BUY candidate as HOLD and does not send a bracket', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-02T16:00:00Z'));
+  vi.stubEnv('REQUIRE_VERIFIED_CATALYST', '0');
+  getTicker.mockResolvedValue({
+    last: 150, close: 149, bid: 149.99, ask: 150.01, volume: 1_000_000,
+    quote_timestamp: new Date().toISOString(), market_data_type: 3,
+  });
+  const engine = createTradingEngine({ pairs: ['AAPL'], minConfidence: 60, autoExecute: true });
+  try {
+    const plan = await engine.generateSignal('AAPL', {}, 50_000);
+    vi.spyOn(engine, 'generateSignal').mockResolvedValue({
+      ...plan, action: 'buy', confidence: 85, entryPrice: 150, stopLoss: 145, takeProfit: 160, positionSize: 10,
+    });
+    const starting = engine.start();
+    await vi.advanceTimersByTimeAsync(13_000);
+    await starting;
+
+    expect(placeBracketOrder).not.toHaveBeenCalled();
+    expect(engine.getStatus().signalReviews[0]).toMatchObject({
+      symbol: 'AAPL',
+      action: 'hold',
+      candidate: 'buy',
+      checks: expect.arrayContaining([{ label: 'Market data', passed: false, detail: 'Delayed IB quote' }]),
+    });
+  } finally {
+    engine.stop();
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+  }
 });

@@ -213,6 +213,8 @@ export async function GET(req: NextRequest) {
       isRunning: isEngineRunning || dbState.isRunning,
       config: engineStatus?.config || dbState.config,
       activePositions: engineStatus?.activePositions || 0,
+      scanPauseReason: engineStatus?.scanPauseReason ?? null,
+      signalReviews: engineStatus?.signalReviews ?? [],
       startedAt: dbState.startedAt,
     };
     

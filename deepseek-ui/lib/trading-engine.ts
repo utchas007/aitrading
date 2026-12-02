@@ -3,7 +3,7 @@
  * Monitors markets, generates signals, and executes trades automatically
  */
 
-import { createIBClient } from './ib-client';
+import { createIBClient, type IBTicker } from './ib-client';
 import { analyzeTechnicalIndicators, getHistoricalPrices, TechnicalSignals } from './technical-indicators';
 import { createRiskManager, RiskManager } from './risk-management';
 import { logActivity } from './activity-logger';
@@ -14,9 +14,9 @@ import {
   getMarketSentiment, calculateEnhancedIndicators, calculatePositionSize,
   SentimentSummary,
 } from './market-intelligence';
-import {
-  getWorldMonitorSummary, getMarketContextForAI,
-} from './worldmonitor-data';
+import { eventNewsInput, getVerifiedMarketEvents, hasVerifiedCatalyst, type VerifiedEvent } from './verified-market-events';
+import { confirmsMacdMomentum, scoreEntrySetup } from './engine/entry-score';
+import { reviewQuote, type SignalCheck, type SignalReview } from './engine/signal-review';
 import { getMarketSession, isNoisyTradingPeriod } from './market-hours';
 import { saveNotification } from './notify';
 import { checkBalanceDrop, alertIBDisconnected } from './alerting';
@@ -26,7 +26,7 @@ import {
   DEFAULT_MAX_DAILY_TRADES, DEFAULT_TRADE_COOLDOWN_HOURS,
   DEFAULT_PARTIAL_PROFIT_PERCENT, DEFAULT_TRAILING_ACTIVATION_PERCENT, DEFAULT_TRAILING_STOP_PERCENT,
   DEFAULT_MAX_DAILY_LOSS_PERCENT, DEFAULT_MAX_POSITIONS_PER_SECTOR, DEFAULT_MAX_HOLD_DAYS,
-  ENTRY_LIMIT_SLIPPAGE, TECHNICAL_WEIGHT, AI_WEIGHT, AI_ONLY_MIN_CONFIDENCE,
+  ENTRY_LIMIT_SLIPPAGE, TECHNICAL_WEIGHT, AI_WEIGHT,
   AGREEMENT_CONFIDENCE_BOOST, VOLUME_CONFIRMATION_RATIO, BB_BELOW_RSI_MAX,
   BB_ABOVE_RSI_MIN, ELEVATED_VIX_MACD_THRESHOLD, BEARISH_SENTIMENT_CONFIDENCE_PENALTY,
   MAX_IB_FAILURE_COUNT, SECTOR_MAP, RATCHET_MIN_INTERVAL_MS,
@@ -102,6 +102,7 @@ export interface TradeSignal {
   technicalSignals: TechnicalSignals;
   timestamp: number;
   marketSentiment?: SentimentSummary | null;
+  verifiedEvents?: VerifiedEvent[];
 }
 
 export interface ActivePosition {
@@ -170,6 +171,9 @@ export class TradingEngine {
   private config: TradingEngineConfig;
   private riskManager: RiskManager;
   private isRunning: boolean = false;
+  private checkingMarkets = false;
+  private scanPauseReason: string | null = null;
+  private signalReviews: SignalReview[] = [];
   private intervalId?: NodeJS.Timeout;
   private positionIntervalId?: NodeJS.Timeout; // Fast loop: SL/TP monitoring every 30s
   private ibFailureCount: number = 0;          // Consecutive IB health check failures
@@ -306,6 +310,7 @@ export class TradingEngine {
 
     // Run initial market check, then repeat at checkInterval
     await this.checkMarkets();
+    if (!this.isRunning) return;
     this.intervalId = setInterval(() => {
       this.checkMarkets();
     }, this.config.checkInterval);
@@ -386,8 +391,19 @@ export class TradingEngine {
    * Check all markets and generate trading signals
    */
   private async checkMarkets(): Promise<void> {
+    if (!this.isRunning || this.checkingMarkets) return;
+    this.checkingMarkets = true;
+    try {
+      await this.runMarketCheck();
+    } finally {
+      this.checkingMarkets = false;
+    }
+  }
+
+  private async runMarketCheck(): Promise<void> {
     // IB reconnect-waiting mode: keep checking every cycle until IB comes back
     if (this.ibWaitingReconnect) {
+      this.scanPauseReason = 'Waiting for Interactive Brokers to reconnect';
       try {
         const health = await createIBClient().getHealth();
         if (health.connected) {
@@ -412,6 +428,7 @@ export class TradingEngine {
     // Optional override: ALLOW_EXTENDED_HOURS_TRADING=1 enables pre/after/overnight.
     // Position monitoring continues on its own 30-second timer regardless.
     if (!canOpenNewTrades) {
+      this.scanPauseReason = 'Entry scanning is outside configured market hours';
       const mins = Math.round(session.nextOpenMs / 60000);
       const wait = mins > 60 ? `${Math.round(mins / 60)}h` : `${mins}m`;
       const todayStr = new Date().toDateString();
@@ -432,6 +449,7 @@ export class TradingEngine {
     // Skip signal generation during noisy open/close windows
     const noisy = isNoisyTradingPeriod();
     if (noisy.isNoisy) {
+      this.scanPauseReason = noisy.reason ?? 'Entry scanning pauses around the open and close';
       logActivity.info(`⏸️ Skipping signals — ${noisy.reason} (positions still monitored)`);
       return;
     }
@@ -442,6 +460,7 @@ export class TradingEngine {
       if (!health.connected) throw new Error('IB reports disconnected');
       this.ibFailureCount = 0; // reset on success
     } catch (err: any) {
+      this.scanPauseReason = 'Interactive Brokers connection unavailable';
       this.ibFailureCount++;
       logActivity.error(`⚠️ IB health check failed (${this.ibFailureCount}/${this.MAX_IB_FAILURES}): ${err.message}`);
       if (this.ibFailureCount >= this.MAX_IB_FAILURES) {
@@ -453,6 +472,7 @@ export class TradingEngine {
       return;
     }
 
+    this.scanPauseReason = null;
     this.lastHeartbeatAt = Date.now(); // Heartbeat: cycle started
     log.info('Checking markets', { pairs: this.config.pairs.length });
     logActivity.analyzing(`Checking markets for ${this.config.pairs.length} pairs...`);
@@ -474,6 +494,7 @@ export class TradingEngine {
       const marketData: Record<string, { price: number; volume: number; change24h: string }> = {};
       logActivity.analyzing(`Fetching live prices for ${effectivePairs.length} symbols (${this.dynamicPairs.size > 0 ? `${this.config.pairs.length} static + ${this.dynamicPairs.size} AI-suggested` : 'static watchlist'})...`);
       for (const symbol of effectivePairs) {
+        if (!this.isRunning) return;
         try {
           const t = await ib.getTicker(symbol);
           const price = t.last ?? t.close ?? 0;
@@ -510,10 +531,17 @@ export class TradingEngine {
 
       // Fetch account balance once per cycle — passed to each generateSignal() call
       let availableCash = 10000;
+      let fundsKnown = false;
       try {
         const balance = await ib.getBalance();
         const cashKey = Object.keys(balance).find(k => k.startsWith('AvailableFunds_'));
-        if (cashKey) availableCash = parseFloat(balance[cashKey]);
+        if (cashKey) {
+          const funds = parseFloat(balance[cashKey]);
+          if (Number.isFinite(funds)) {
+            availableCash = funds;
+            fundsKnown = true;
+          }
+        }
         logActivity.info(`💵 Available cash: $${availableCash.toLocaleString()}`);
         // Balance drop alerting + daily account value for drawdown %
         const netLiqKey = Object.keys(balance).find(k => k.startsWith('NetLiquidation_'));
@@ -528,6 +556,7 @@ export class TradingEngine {
       // Daily drawdown guard — stop new signals if today's losses exceed the limit
       const dailyLossLimit = this.config.maxDailyLossPercent * this.dailyAccountValue;
       if (this.dailyRealizedPnl < -dailyLossLimit) {
+        this.scanPauseReason = 'Daily loss limit reached';
         logActivity.warning(
           `🚫 Daily drawdown limit hit — today's P&L: $${this.dailyRealizedPnl.toFixed(2)} | ` +
           `Limit: -$${dailyLossLimit.toFixed(2)} (${(this.config.maxDailyLossPercent * 100).toFixed(1)}% of $${this.dailyAccountValue.toLocaleString()}) | ` +
@@ -538,23 +567,56 @@ export class TradingEngine {
 
       // Check each trading pair — 12s delay between analysis cycles to respect IB OHLC pacing
       for (const pair of effectivePairs) {
+        if (!this.isRunning) return;
         try {
           logActivity.analyzing(`Analyzing ${pair}...`);
           await new Promise(r => setTimeout(r, 12000));
+          if (!this.isRunning) return;
           const signal = await this.generateSignal(pair, marketData, availableCash);
           
           // Log the signal details
           logActivity.calculating(`${pair}: RSI ${signal.technicalSignals.rsi.toFixed(1)}, MACD ${signal.technicalSignals.macd.trend}, Confidence ${signal.confidence}%`);
 
-          if (signal.action !== 'hold' && signal.confidence >= this.config.minConfidence) {
-            // Check if trade is allowed (cooldown, daily limit, profit margin)
+          const events = signal.verifiedEvents ?? [];
+          const hasCatalyst = hasVerifiedCatalyst(events, pair, Date.now());
+          const catalystRequired = process.env.REQUIRE_VERIFIED_CATALYST === '1';
+          const checks: SignalCheck[] = [
+            { label: 'Directional setup', passed: signal.action !== 'hold', detail: signal.reasoning },
+            { label: 'Strength', passed: signal.confidence >= this.config.minConfidence, detail: `${signal.confidence} / 100, minimum ${this.config.minConfidence}` },
+            {
+              label: 'Issuer catalyst',
+              passed: hasCatalyst || !catalystRequired,
+              detail: hasCatalyst ? 'Recent verified issuer event' : catalystRequired ? 'A verified issuer event is required' : 'Technical setup allowed without an issuer event',
+            },
+          ];
+          let quote: IBTicker | undefined;
+          if (checks.every(check => check.passed)) {
             const tradeAllowed = this.isTradeAllowed(signal);
-
-            if (!tradeAllowed.allowed) {
-              logActivity.warning(`❌ Trade blocked for ${pair}: ${tradeAllowed.reason}`);
-              continue;
+            checks.push({
+              label: 'Trade limits and costs',
+              passed: tradeAllowed.allowed,
+              detail: tradeAllowed.reason ?? `Estimated ${tradeAllowed.expectedProfitPercent?.toFixed(2)}% move to target after fees`,
+            });
+            checks.push({
+              label: 'Available funds',
+              passed: fundsKnown && availableCash > 0,
+              detail: fundsKnown ? (availableCash > 0 ? 'Positive funds confirmed by IB' : 'No available funds') : 'Broker balance unavailable',
+            });
+            try {
+              quote = await ib.getTicker(pair);
+            } catch (error) {
+              log.warn('Entry quote unavailable', { pair, error: String(error) });
             }
+            checks.push(...reviewQuote(quote, signal));
+          }
+          const blocker = checks.find(check => !check.passed);
+          this.recordSignalReview(signal, checks, blocker ? 'hold' : signal.action);
+          if (blocker) {
+            logActivity.info(`${pair}: HOLD | Confidence: ${signal.confidence}% | ${blocker.detail}`);
+            continue;
+          }
 
+          if (signal.action !== 'hold') {
             log.info('Signal generated', {
               pair,
               action: signal.action.toUpperCase(),
@@ -563,26 +625,22 @@ export class TradingEngine {
               stopLoss: signal.stopLoss.toFixed(2),
               takeProfit: signal.takeProfit.toFixed(2),
               positionSize: signal.positionSize,
-              expectedProfitPct: tradeAllowed.expectedProfitPercent?.toFixed(2),
               reasoning: signal.reasoning,
             });
 
             logActivity.info(`🎯 Signal: ${signal.action.toUpperCase()} ${pair} | Confidence: ${signal.confidence}% | Entry: $${signal.entryPrice.toFixed(2)}`);
             logActivity.info(`📊 ${signal.reasoning}`);
-            logActivity.info(`💰 Expected profit: ${tradeAllowed.expectedProfitPercent?.toFixed(2)}% after ${(this.config.tradingFeePercent * 200).toFixed(2)}% fees`);
 
             // Save signal to database (sentiment returned alongside signal)
             void saveSignalToDb(signal, signal.marketSentiment).catch(e =>
               log.error('saveSignalToDb escaped internal catch', { error: String(e) })
             );
 
-            if (this.config.autoExecute) {
-              await this.executeSignal(signal);
+            if (this.config.autoExecute && this.isRunning && quote) {
+              await this.executeSignal(signal, quote);
             } else {
               logActivity.warning(`Validation mode: Would ${signal.action.toUpperCase()} ${pair} at $${signal.entryPrice.toFixed(2)}`);
             }
-          } else if (signal.action === 'hold') {
-            logActivity.info(`${pair}: HOLD | Confidence: ${signal.confidence}% | ${signal.reasoning}`);
           }
         } catch (error) {
           log.error(`Error checking pair`, { pair, error: String(error) });
@@ -597,14 +655,39 @@ export class TradingEngine {
     }
   }
 
+  private recordSignalReview(signal: TradeSignal, checks: SignalCheck[], action: TradeSignal['action']): void {
+    const review: SignalReview = {
+      symbol: signal.pair,
+      action,
+      candidate: signal.action,
+      confidence: signal.confidence,
+      reviewedAt: new Date().toISOString(),
+      checks,
+      sources: (signal.verifiedEvents ?? []).map(event => ({
+        title: event.title,
+        source: event.source,
+        url: event.url,
+        publishedAt: event.publishedAt.toISOString(),
+        firstSeenAt: event.firstSeenAt.toISOString(),
+      })),
+    };
+    this.signalReviews = [review, ...this.signalReviews].slice(0, 10);
+    void import('./db').then(({ prisma }) => prisma.activityLog.create({
+      data: {
+        type: 'signal_review',
+        message: `${review.symbol} ${review.action.toUpperCase()} signal review`,
+        pair: review.symbol,
+        data: { ...review, checks: review.checks.map(check => ({ ...check })) },
+      },
+    })).catch(error => log.warn('Signal review could not be archived', { pair: signal.pair, error: String(error) }));
+  }
+
   /**
    * Off-hours prep: fetch OHLC history + news + AI sentiment so the bot is
    * ready to act the moment the market opens. No live tickers, no execution.
    */
   private async gatherOffHoursData(): Promise<void> {
     log.info('Running pre-open prep');
-
-    const news = await this.fetchWorldMonitorNews();
 
     for (const pair of this.config.pairs) {
       try {
@@ -620,15 +703,13 @@ export class TradingEngine {
         const technicalsForAI = {
           rsi: technicalSignals.rsi,
           rsiSignal: technicalSignals.rsiSignal,
-          macd: technicalSignals.macd,
-          bollingerBands: technicalSignals.bollingerBands,
-          ema: technicalSignals.ema,
-          volume: technicalSignals.volume,
+          macd: technicalSignals.macd.trend,
         };
 
-        const aiAnalysis = await this.getAISentimentAnalysis(
-          pair, news, { price: currentPrice, volume: 0, change24h: '0' }, technicalsForAI,
-        );
+        const events = await getVerifiedMarketEvents(pair);
+        const aiAnalysis = events.length ? await this.getAISentimentAnalysis(
+          pair, eventNewsInput(events), { [pair]: { price: currentPrice, volume: 0, change24h: '0' } }, technicalsForAI,
+        ) : null;
 
         const sentiment = aiAnalysis?.sentiment ?? 'neutral';
         logActivity.info(
@@ -665,7 +746,7 @@ export class TradingEngine {
   /**
    * Get AI sentiment analysis — supports both stocks and crypto
    */
-  private async getAISentimentAnalysis(pair: string, news: any[], marketData: any, technicals?: any, worldContext?: string): Promise<any> {
+  private async getAISentimentAnalysis(pair: string, news: ReturnType<typeof eventNewsInput>, marketData: any, technicals?: any): Promise<any> {
     try {
       // Detect if this is a stock symbol (uppercase letters only, 1-5 chars, no numbers)
       const isStock = /^[A-Z]{1,5}$/.test(pair);
@@ -676,11 +757,10 @@ export class TradingEngine {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pair,
-          news: news.slice(0, 10),
+          news,
           marketData,
           assetType: isStock ? 'stock' : 'crypto',
-          technicals: technicals ?? null,
-          worldContext: worldContext ?? null, // Global market context from World Monitor
+          technicals,
         }),
       });
 
@@ -732,8 +812,7 @@ export class TradingEngine {
       // 1h data unavailable — proceed without MTF filter
     }
 
-    // Fetch World Monitor news for fundamental analysis
-    const news = await this.fetchWorldMonitorNews();
+    const verifiedEvents = await getVerifiedMarketEvents(pair);
 
     // Get AI sentiment analysis — pass technicals so AI has full context
     let aiAnalysis = null;
@@ -749,29 +828,9 @@ export class TradingEngine {
         : '0.00',
     };
 
-    // Get World Monitor global context for AI analysis
-    let worldContext: string | undefined;
-    let worldMonitorData: Awaited<ReturnType<typeof getWorldMonitorSummary>> | null = null;
-    try {
-      worldMonitorData = await getWorldMonitorSummary();
-      worldContext = await getMarketContextForAI();
-      
-      // Log geopolitical risk if elevated
-      if (worldMonitorData.geopoliticalRisk.level !== 'low') {
-        logActivity.warning(`🌍 Geopolitical Risk: ${worldMonitorData.geopoliticalRisk.level.toUpperCase()} (${worldMonitorData.geopoliticalRisk.score}/100) | ${worldMonitorData.geopoliticalRisk.marketImpact}`);
-      }
-      
-      // Log commodity prices impact
-      const oil = worldMonitorData.commodities.find(c => c.name.includes('Oil'));
-      if (oil && Math.abs(oil.changePercent) > 2) {
-        logActivity.info(`🛢️ Oil ${oil.changePercent > 0 ? 'up' : 'down'} ${Math.abs(oil.changePercent).toFixed(1)}% - may impact energy sector`);
-      }
-    } catch (e) {
-      // World Monitor data is optional enhancement
+    if (hasVerifiedCatalyst(verifiedEvents, pair, Date.now())) {
+      aiAnalysis = await this.getAISentimentAnalysis(pair, eventNewsInput(verifiedEvents), marketData, technicalsForAI);
     }
-
-    // Always call AI analysis with full context
-    aiAnalysis = await this.getAISentimentAnalysis(pair, news, marketData, technicalsForAI, worldContext);
     if (aiAnalysis) {
       logActivity.info(`🤖 AI Sentiment for ${pair}: ${aiAnalysis.sentiment} | Signal: ${aiAnalysis.signal} | Confidence: ${aiAnalysis.confidence}%`);
     }
@@ -791,11 +850,11 @@ export class TradingEngine {
       // Hard blocks — override everything
       if (!vix.tradingAllowed) {
         logActivity.warning(`🚫 ${pair}: VIX ${vix.value.toFixed(1)} too high — trading blocked`);
-        return { pair, action: 'hold', confidence: 0, entryPrice: currentPrice, stopLoss: currentPrice, takeProfit: currentPrice, positionSize: 0, reasoning: vix.interpretation, technicalSignals, timestamp: Date.now() };
+        return { pair, action: 'hold', confidence: 0, entryPrice: currentPrice, stopLoss: currentPrice, takeProfit: currentPrice, positionSize: 0, reasoning: vix.interpretation, technicalSignals, timestamp: Date.now(), verifiedEvents };
       }
       if (!earnings.tradingAllowed) {
         logActivity.warning(`🚫 ${pair}: ${earnings.interpretation}`);
-        return { pair, action: 'hold', confidence: 0, entryPrice: currentPrice, stopLoss: currentPrice, takeProfit: currentPrice, positionSize: 0, reasoning: earnings.interpretation, technicalSignals, timestamp: Date.now() };
+        return { pair, action: 'hold', confidence: 0, entryPrice: currentPrice, stopLoss: currentPrice, takeProfit: currentPrice, positionSize: 0, reasoning: earnings.interpretation, technicalSignals, timestamp: Date.now(), verifiedEvents };
       }
       // SPY downtrend: block new BUY signals — only allow sells/holds
       if (spyTrend.trend === 'downtrend') {
@@ -806,38 +865,14 @@ export class TradingEngine {
     }
 
     // ── Determine action: technicals + AI + market intelligence ──────────────
-    let action: 'buy' | 'sell' | 'hold' = 'hold';
-    let confidence = technicalSignals.confidence;
-
-    if (aiAnalysis) {
-      const technicalWeight = 0.6;
-      const aiWeight = 0.4;
-      let aiScore = 50;
-      if (aiAnalysis.signal === 'BUY') aiScore = aiAnalysis.confidence;
-      else if (aiAnalysis.signal === 'SELL') aiScore = 100 - aiAnalysis.confidence;
-
-      confidence = Math.round((technicalSignals.confidence * technicalWeight) + (aiScore * aiWeight));
-
-      if (technicalSignals.overallSignal === 'strong_buy' || technicalSignals.overallSignal === 'buy') {
-        if (aiAnalysis.signal === 'BUY') { action = 'buy'; confidence = Math.min(confidence + AGREEMENT_CONFIDENCE_BOOST, 100); }
-        else if (aiAnalysis.signal === 'SELL') { action = 'hold'; confidence = 50; }
-        else { action = 'buy'; }
-      } else if (technicalSignals.overallSignal === 'strong_sell' || technicalSignals.overallSignal === 'sell') {
-        if (aiAnalysis.signal === 'SELL') { action = 'sell'; confidence = Math.min(confidence + AGREEMENT_CONFIDENCE_BOOST, 100); }
-        else if (aiAnalysis.signal === 'BUY') { action = 'hold'; confidence = 50; }
-        else { action = 'sell'; }
-      } else {
-        if (aiAnalysis.signal === 'BUY' && aiAnalysis.confidence >= AI_ONLY_MIN_CONFIDENCE) action = 'buy';
-        else if (aiAnalysis.signal === 'SELL' && aiAnalysis.confidence >= AI_ONLY_MIN_CONFIDENCE) action = 'sell';
-      }
-    } else {
-      if (technicalSignals.overallSignal === 'strong_buy' || technicalSignals.overallSignal === 'buy') action = 'buy';
-      else if (technicalSignals.overallSignal === 'strong_sell' || technicalSignals.overallSignal === 'sell') action = 'sell';
-    }
+    const setup = scoreEntrySetup(technicalSignals, aiAnalysis);
+    let { action, confidence } = setup;
+    let holdReason = setup.reason;
 
     // ── SPY downtrend: hard block BUY, allow SELL ────────────────────────────
     // In a downtrend don't buy dips — but SELL signals are valid and desirable.
     if (action === 'buy' && marketSentiment?.spyTrend.trend === 'downtrend') {
+      holdReason = 'SPY downtrend blocked the buy';
       logActivity.warning(`${pair}: SPY downtrend — BUY blocked. SELL signals still allowed.`);
       action = 'hold';
     }
@@ -862,6 +897,7 @@ export class TradingEngine {
         volumeRatio = adjustedAvg > 0 ? technicalSignals.volume.current / adjustedAvg : 1;
       }
       if (volumeRatio < VOLUME_CONFIRMATION_RATIO) {
+        holdReason = `Volume is ${volumeRatio.toFixed(2)} times the expected volume for this time of day`;
         logActivity.warning(`${pair}: Weak volume (${volumeRatio.toFixed(1)}× time-adj avg) — insufficient conviction. Switching to HOLD.`);
         action = 'hold';
       }
@@ -872,12 +908,14 @@ export class TradingEngine {
     // Above upper band is only a valid short if RSI confirms overbought (>60).
     if (action === 'buy' && technicalSignals.bollingerBands.position === 'below') {
       if (technicalSignals.rsi >= BB_BELOW_RSI_MAX) {
+        holdReason = 'RSI did not confirm the move below the lower Bollinger Band';
         logActivity.warning(`${pair}: Below BB but RSI not oversold (${technicalSignals.rsi.toFixed(0)}) — false signal. HOLD.`);
         action = 'hold';
       }
     }
     if (action === 'sell' && technicalSignals.bollingerBands.position === 'above') {
       if (technicalSignals.rsi <= BB_ABOVE_RSI_MIN) {
+        holdReason = 'RSI did not confirm the move above the upper Bollinger Band';
         logActivity.warning(`${pair}: Above BB but RSI not overbought (${technicalSignals.rsi.toFixed(0)}) — false signal. HOLD.`);
         action = 'hold';
       }
@@ -898,11 +936,11 @@ export class TradingEngine {
     }
 
     // ── Micro filter 3: VIX + MACD stability ─────────────────────────────────
-    // At elevated VIX (>22), require MACD histogram > 0 to confirm trend has
-    // actual momentum behind it — not just a noise spike.
+    // Require momentum in the setup's direction during elevated volatility.
     if (action !== 'hold' && (marketSentiment?.vix.value ?? 0) > ELEVATED_VIX_MACD_THRESHOLD) {
-      if (technicalSignals.macd.histogram <= 0) {
-        logActivity.warning(`${pair}: Elevated VIX + MACD histogram ≤ 0 (${technicalSignals.macd.histogram.toFixed(2)}) — no momentum. HOLD.`);
+      if (!confirmsMacdMomentum(action, technicalSignals.macd.histogram)) {
+        holdReason = 'Elevated volatility requires MACD momentum in the setup direction';
+        logActivity.warning(`${pair}: MACD momentum is unconfirmed during elevated volatility. HOLD.`);
         action = 'hold';
       }
     }
@@ -918,6 +956,7 @@ export class TradingEngine {
         confidence = Math.max(0, confidence - 20);
         logActivity.warning(`${pair}: 1H trend opposes ${action.toUpperCase()} signal — confidence cut to ${confidence}%`);
         if (confidence < this.config.minConfidence) {
+          holdReason = 'The hourly trend opposed the daily setup';
           action = 'hold';
           logActivity.warning(`${pair}: MTF filter blocked signal (confidence ${confidence}% < threshold ${this.config.minConfidence}%)`);
         }
@@ -938,6 +977,7 @@ export class TradingEngine {
 
     // Block trade if fees eat profit
     if (action !== 'hold' && !sizing.worthTrading) {
+      holdReason = `Estimated profit of $${sizing.expectedProfit} is below the $${sizing.minimumProfitNeeded} minimum after costs`;
       logActivity.warning(`${pair}: Trade not worth it — expected profit $${sizing.expectedProfit} < min $${sizing.minimumProfitNeeded} after fees`);
       action = 'hold';
     }
@@ -958,6 +998,7 @@ export class TradingEngine {
       }
     }
     if (positionSize < 1) {
+      holdReason ??= 'Position sizing fell below one share';
       logActivity.warning(`${pair}: Position size < 1 share. Skipping.`);
       action = 'hold';
       positionSize = 0;
@@ -971,7 +1012,7 @@ export class TradingEngine {
       ? sizing.takeProfitPrice
       : currentPrice * (1 - this.config.takeProfitPercent);
 
-    const reasoning = this.generateReasoning(technicalSignals, aiAnalysis);
+    const reasoning = [holdReason, this.generateReasoning(technicalSignals, aiAnalysis)].filter(Boolean).join(' | ');
 
     return {
       pair,
@@ -985,6 +1026,7 @@ export class TradingEngine {
       technicalSignals,
       timestamp: Date.now(),
       marketSentiment,
+      verifiedEvents,
     };
   }
 
@@ -1013,6 +1055,10 @@ export class TradingEngine {
     const existingPos = [...this.activePositions.values()].find(p => p.pair === signal.pair);
     if (existingPos) {
       return { allowed: false, reason: `Position already open for ${signal.pair} (${existingPos.type})` };
+    }
+
+    if (this.activePositions.size >= this.config.maxPositions) {
+      return { allowed: false, reason: `Open position limit reached (${this.config.maxPositions})` };
     }
 
     // Check daily trade limit
@@ -1073,14 +1119,14 @@ export class TradingEngine {
   /**
    * Execute a trading signal
    */
-  private async executeSignal(signal: TradeSignal): Promise<void> {
+  private async executeSignal(signal: TradeSignal, quote: IBTicker): Promise<void> {
     try {
       log.info('Executing order', { action: signal.action.toUpperCase(), pair: signal.pair });
       logActivity.executing(`Executing ${signal.action.toUpperCase()} order for ${signal.pair}...`);
 
       const ib = createIBClient();
 
-      if (signal.action === 'hold') return;
+      if (signal.action === 'hold' || !this.isRunning || !this.config.autoExecute) return;
 
       // Hard gate: regular-hours only by default; optional extended-hours via env toggle.
       const execSession = getMarketSession();
@@ -1145,6 +1191,14 @@ export class TradingEngine {
           ? parseFloat((signal.entryPrice * (1 + limitSlippage)).toFixed(2))
           : parseFloat((signal.entryPrice * (1 - limitSlippage)).toFixed(2));
         const useExtendedRouting = !execSession.isOpen;
+
+        if (!this.isRunning) return;
+        const finalChecks = reviewQuote(quote, { ...signal, entryPrice: entryLimit });
+        const failedQuoteCheck = finalChecks.find(check => !check.passed);
+        if (failedQuoteCheck) {
+          logActivity.warning(`Order blocked for ${signal.pair}. ${failedQuoteCheck.detail}`);
+          return;
+        }
 
         const bracket = await ib.placeBracketOrder({
           symbol:           signal.pair,
@@ -1297,7 +1351,7 @@ export class TradingEngine {
           : '0.00',
       };
 
-      const news = await this.fetchWorldMonitorNews();
+      const news = eventNewsInput(await getVerifiedMarketEvents(position.pair));
       const aiAnalysis = await this.getAISentimentAnalysis(
         position.pair,
         news,
@@ -2589,6 +2643,8 @@ export class TradingEngine {
       isRunning:          this.isRunning,
       config:             this.config,
       activePositions:    this.getActivePositions().length,
+      scanPauseReason:    this.scanPauseReason,
+      signalReviews:      this.signalReviews,
       lastHeartbeatAt:    this.lastHeartbeatAt || null,
       secondsSinceHeartbeat: this.lastHeartbeatAt
         ? Math.round((Date.now() - this.lastHeartbeatAt) / 1000)

@@ -186,3 +186,17 @@ model BotCache {
   value     Json
   updatedAt DateTime @updatedAt
 }
+
+model VerifiedMarketEvent {
+  id          String   @id
+  symbol      String?
+  kind        String
+  source      String
+  title       String
+  description String
+  url         String
+  publishedAt DateTime
+  firstSeenAt DateTime @default(now())
+
+  @@index([symbol, firstSeenAt])
+}
