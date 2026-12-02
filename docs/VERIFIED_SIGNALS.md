@@ -10,14 +10,16 @@ The scanner uses a directional technical setup and can incorporate AI interpreta
 
 ## Deploy the schema and broker fields
 
-From `deepseek-ui`, set `DATABASE_URL` for your intended database and run:
+From `deepseek-ui`, set `DATABASE_URL` for your intended database and use the project's schema setup commands. [Database setup](../DATABASE_SETUP.md)
 
 ```powershell
-npx prisma migrate deploy
+npx prisma db push
 npx prisma generate
 ```
 
 Deploy the updated `ib_service.py` with the scanner. Entry reviews use the broker's market data type, tick receipt time, last traded price, reported volume, bid and ask, and halt flag. Execution requires live broker data and a passing review.
+
+The verified event migration adds the archive to an existing schema. The legacy migration chain expects `Notification` to exist before it adds that table's index. Use the project's database setup for fresh installations. [Verified event migration](../deepseek-ui/prisma/migrations/20261202000001_verified_market_events/migration.sql)
 
 | Setting | Default | Effect |
 | --- | --- | --- |
