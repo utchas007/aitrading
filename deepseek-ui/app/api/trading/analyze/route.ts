@@ -148,6 +148,14 @@ Format your response as JSON with these fields:
       const jsonMatch = cleanedResponse.match(/\{[\s\S]*\}/);
       if (jsonMatch) {
         analysis = JSON.parse(jsonMatch[0]);
+        if (!['BUY', 'SELL', 'HOLD'].includes(analysis?.signal)
+            || typeof analysis.confidence !== 'number'
+            || !Number.isFinite(analysis.confidence)
+            || analysis.confidence < 0 || analysis.confidence > 100
+            || typeof analysis.sentiment !== 'string'
+            || typeof analysis.recommendation !== 'string') {
+          throw new Error('AI analysis did not match the expected signal format');
+        }
       } else {
         // Fallback: create structured response from text
         analysis = {

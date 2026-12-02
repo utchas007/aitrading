@@ -19,10 +19,10 @@ import {
   type SentimentSummary,
 } from '../market-intelligence';
 import { eventNewsInput, getVerifiedMarketEvents } from '../verified-market-events';
+import { confirmsMacdMomentum, scoreEntrySetup } from './entry-score';
 import { logActivity } from '../activity-logger';
 import { createLogger } from '../logger';
 import {
-  TECHNICAL_WEIGHT, AI_WEIGHT, AI_ONLY_MIN_CONFIDENCE, AGREEMENT_CONFIDENCE_BOOST,
   VOLUME_CONFIRMATION_RATIO, BB_BELOW_RSI_MAX, BB_ABOVE_RSI_MIN,
   ELEVATED_VIX_MACD_THRESHOLD, BEARISH_SENTIMENT_CONFIDENCE_PENALTY,
 } from '../constants';
@@ -255,29 +255,8 @@ export async function generateSignal(opts: GenerateSignalOptions): Promise<Trade
   }
 
   // ── Determine action ──────────────────────────────────────────────────────
-  let action: 'buy' | 'sell' | 'hold' = 'hold';
-  let confidence = technicalSignals.confidence;
-
-  if (aiAnalysis) {
-    const aiScore = aiAnalysis.signal === 'BUY' ? aiAnalysis.confidence : aiAnalysis.signal === 'SELL' ? 100 - aiAnalysis.confidence : 50;
-    confidence = Math.round((technicalSignals.confidence * TECHNICAL_WEIGHT) + (aiScore * AI_WEIGHT));
-
-    if (technicalSignals.overallSignal === 'strong_buy' || technicalSignals.overallSignal === 'buy') {
-      if (aiAnalysis.signal === 'BUY') { action = 'buy'; confidence = Math.min(confidence + AGREEMENT_CONFIDENCE_BOOST, 100); }
-      else if (aiAnalysis.signal === 'SELL') { action = 'hold'; confidence = 50; }
-      else { action = 'buy'; }
-    } else if (technicalSignals.overallSignal === 'strong_sell' || technicalSignals.overallSignal === 'sell') {
-      if (aiAnalysis.signal === 'SELL') { action = 'sell'; confidence = Math.min(confidence + AGREEMENT_CONFIDENCE_BOOST, 100); }
-      else if (aiAnalysis.signal === 'BUY') { action = 'hold'; confidence = 50; }
-      else { action = 'sell'; }
-    } else {
-      if (aiAnalysis.signal === 'BUY'  && aiAnalysis.confidence >= AI_ONLY_MIN_CONFIDENCE) action = 'buy';
-      if (aiAnalysis.signal === 'SELL' && aiAnalysis.confidence >= AI_ONLY_MIN_CONFIDENCE) action = 'sell';
-    }
-  } else {
-    if (technicalSignals.overallSignal === 'strong_buy'  || technicalSignals.overallSignal === 'buy')  action = 'buy';
-    if (technicalSignals.overallSignal === 'strong_sell' || technicalSignals.overallSignal === 'sell') action = 'sell';
-  }
+  const setup = scoreEntrySetup(technicalSignals, aiAnalysis);
+  let { action, confidence } = setup;
 
   // SPY downtrend: block BUY
   if (action === 'buy' && marketSentiment?.spyTrend.trend === 'downtrend') {
@@ -310,8 +289,8 @@ export async function generateSignal(opts: GenerateSignalOptions): Promise<Trade
   }
 
   // Micro-filter: VIX + MACD
-  if (action !== 'hold' && (marketSentiment?.vix.value ?? 0) > ELEVATED_VIX_MACD_THRESHOLD && technicalSignals.macd.histogram <= 0) {
-    logActivity.warning(`${pair}: Elevated VIX + MACD histogram ≤ 0 — no momentum. HOLD.`);
+  if (action !== 'hold' && (marketSentiment?.vix.value ?? 0) > ELEVATED_VIX_MACD_THRESHOLD && !confirmsMacdMomentum(action, technicalSignals.macd.histogram)) {
+    logActivity.warning(`${pair}: MACD momentum is unconfirmed during elevated volatility. HOLD.`);
     action = 'hold';
   }
 
@@ -345,7 +324,7 @@ export async function generateSignal(opts: GenerateSignalOptions): Promise<Trade
     stopLoss,
     takeProfit,
     positionSize,
-    reasoning:        generateReasoning(technicalSignals, aiAnalysis),
+    reasoning:        [setup.reason, generateReasoning(technicalSignals, aiAnalysis)].filter(Boolean).join(' | '),
     technicalSignals,
     timestamp:        Date.now(),
     marketSentiment,

@@ -15,6 +15,7 @@ import {
   SentimentSummary,
 } from './market-intelligence';
 import { eventNewsInput, getVerifiedMarketEvents, type VerifiedEvent } from './verified-market-events';
+import { confirmsMacdMomentum, scoreEntrySetup } from './engine/entry-score';
 import { getMarketSession, isNoisyTradingPeriod } from './market-hours';
 import { saveNotification } from './notify';
 import { checkBalanceDrop, alertIBDisconnected } from './alerting';
@@ -24,7 +25,7 @@ import {
   DEFAULT_MAX_DAILY_TRADES, DEFAULT_TRADE_COOLDOWN_HOURS,
   DEFAULT_PARTIAL_PROFIT_PERCENT, DEFAULT_TRAILING_ACTIVATION_PERCENT, DEFAULT_TRAILING_STOP_PERCENT,
   DEFAULT_MAX_DAILY_LOSS_PERCENT, DEFAULT_MAX_POSITIONS_PER_SECTOR, DEFAULT_MAX_HOLD_DAYS,
-  ENTRY_LIMIT_SLIPPAGE, TECHNICAL_WEIGHT, AI_WEIGHT, AI_ONLY_MIN_CONFIDENCE,
+  ENTRY_LIMIT_SLIPPAGE, TECHNICAL_WEIGHT, AI_WEIGHT,
   AGREEMENT_CONFIDENCE_BOOST, VOLUME_CONFIRMATION_RATIO, BB_BELOW_RSI_MAX,
   BB_ABOVE_RSI_MIN, ELEVATED_VIX_MACD_THRESHOLD, BEARISH_SENTIMENT_CONFIDENCE_PENALTY,
   MAX_IB_FAILURE_COUNT, SECTOR_MAP, RATCHET_MIN_INTERVAL_MS,
@@ -779,34 +780,8 @@ export class TradingEngine {
     }
 
     // ── Determine action: technicals + AI + market intelligence ──────────────
-    let action: 'buy' | 'sell' | 'hold' = 'hold';
-    let confidence = technicalSignals.confidence;
-
-    if (aiAnalysis) {
-      const technicalWeight = 0.6;
-      const aiWeight = 0.4;
-      let aiScore = 50;
-      if (aiAnalysis.signal === 'BUY') aiScore = aiAnalysis.confidence;
-      else if (aiAnalysis.signal === 'SELL') aiScore = 100 - aiAnalysis.confidence;
-
-      confidence = Math.round((technicalSignals.confidence * technicalWeight) + (aiScore * aiWeight));
-
-      if (technicalSignals.overallSignal === 'strong_buy' || technicalSignals.overallSignal === 'buy') {
-        if (aiAnalysis.signal === 'BUY') { action = 'buy'; confidence = Math.min(confidence + AGREEMENT_CONFIDENCE_BOOST, 100); }
-        else if (aiAnalysis.signal === 'SELL') { action = 'hold'; confidence = 50; }
-        else { action = 'buy'; }
-      } else if (technicalSignals.overallSignal === 'strong_sell' || technicalSignals.overallSignal === 'sell') {
-        if (aiAnalysis.signal === 'SELL') { action = 'sell'; confidence = Math.min(confidence + AGREEMENT_CONFIDENCE_BOOST, 100); }
-        else if (aiAnalysis.signal === 'BUY') { action = 'hold'; confidence = 50; }
-        else { action = 'sell'; }
-      } else {
-        if (aiAnalysis.signal === 'BUY' && aiAnalysis.confidence >= AI_ONLY_MIN_CONFIDENCE) action = 'buy';
-        else if (aiAnalysis.signal === 'SELL' && aiAnalysis.confidence >= AI_ONLY_MIN_CONFIDENCE) action = 'sell';
-      }
-    } else {
-      if (technicalSignals.overallSignal === 'strong_buy' || technicalSignals.overallSignal === 'buy') action = 'buy';
-      else if (technicalSignals.overallSignal === 'strong_sell' || technicalSignals.overallSignal === 'sell') action = 'sell';
-    }
+    const setup = scoreEntrySetup(technicalSignals, aiAnalysis);
+    let { action, confidence } = setup;
 
     // ── SPY downtrend: hard block BUY, allow SELL ────────────────────────────
     // In a downtrend don't buy dips — but SELL signals are valid and desirable.
@@ -871,11 +846,10 @@ export class TradingEngine {
     }
 
     // ── Micro filter 3: VIX + MACD stability ─────────────────────────────────
-    // At elevated VIX (>22), require MACD histogram > 0 to confirm trend has
-    // actual momentum behind it — not just a noise spike.
+    // Require momentum in the setup's direction during elevated volatility.
     if (action !== 'hold' && (marketSentiment?.vix.value ?? 0) > ELEVATED_VIX_MACD_THRESHOLD) {
-      if (technicalSignals.macd.histogram <= 0) {
-        logActivity.warning(`${pair}: Elevated VIX + MACD histogram ≤ 0 (${technicalSignals.macd.histogram.toFixed(2)}) — no momentum. HOLD.`);
+      if (!confirmsMacdMomentum(action, technicalSignals.macd.histogram)) {
+        logActivity.warning(`${pair}: MACD momentum is unconfirmed during elevated volatility. HOLD.`);
         action = 'hold';
       }
     }
@@ -944,7 +918,7 @@ export class TradingEngine {
       ? sizing.takeProfitPrice
       : currentPrice * (1 - this.config.takeProfitPercent);
 
-    const reasoning = this.generateReasoning(technicalSignals, aiAnalysis);
+    const reasoning = [setup.reason, this.generateReasoning(technicalSignals, aiAnalysis)].filter(Boolean).join(' | ');
 
     return {
       pair,
