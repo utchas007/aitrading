@@ -14,9 +14,7 @@ import {
   getMarketSentiment, calculateEnhancedIndicators, calculatePositionSize,
   SentimentSummary,
 } from './market-intelligence';
-import {
-  getWorldMonitorSummary, getMarketContextForAI,
-} from './worldmonitor-data';
+import { eventNewsInput, getVerifiedMarketEvents, type VerifiedEvent } from './verified-market-events';
 import { getMarketSession, isNoisyTradingPeriod } from './market-hours';
 import { saveNotification } from './notify';
 import { checkBalanceDrop, alertIBDisconnected } from './alerting';
@@ -102,6 +100,7 @@ export interface TradeSignal {
   technicalSignals: TechnicalSignals;
   timestamp: number;
   marketSentiment?: SentimentSummary | null;
+  verifiedEvents?: VerifiedEvent[];
 }
 
 export interface ActivePosition {
@@ -604,8 +603,6 @@ export class TradingEngine {
   private async gatherOffHoursData(): Promise<void> {
     log.info('Running pre-open prep');
 
-    const news = await this.fetchWorldMonitorNews();
-
     for (const pair of this.config.pairs) {
       try {
         const priceData = await getHistoricalPrices(pair, 1440); // daily bars via Yahoo fallback
@@ -620,15 +617,13 @@ export class TradingEngine {
         const technicalsForAI = {
           rsi: technicalSignals.rsi,
           rsiSignal: technicalSignals.rsiSignal,
-          macd: technicalSignals.macd,
-          bollingerBands: technicalSignals.bollingerBands,
-          ema: technicalSignals.ema,
-          volume: technicalSignals.volume,
+          macd: technicalSignals.macd.trend,
         };
 
-        const aiAnalysis = await this.getAISentimentAnalysis(
-          pair, news, { price: currentPrice, volume: 0, change24h: '0' }, technicalsForAI,
-        );
+        const events = await getVerifiedMarketEvents(pair);
+        const aiAnalysis = events.length ? await this.getAISentimentAnalysis(
+          pair, eventNewsInput(events), { [pair]: { price: currentPrice, volume: 0, change24h: '0' } }, technicalsForAI,
+        ) : null;
 
         const sentiment = aiAnalysis?.sentiment ?? 'neutral';
         logActivity.info(
@@ -665,7 +660,7 @@ export class TradingEngine {
   /**
    * Get AI sentiment analysis — supports both stocks and crypto
    */
-  private async getAISentimentAnalysis(pair: string, news: any[], marketData: any, technicals?: any, worldContext?: string): Promise<any> {
+  private async getAISentimentAnalysis(pair: string, news: ReturnType<typeof eventNewsInput>, marketData: any, technicals?: any): Promise<any> {
     try {
       // Detect if this is a stock symbol (uppercase letters only, 1-5 chars, no numbers)
       const isStock = /^[A-Z]{1,5}$/.test(pair);
@@ -676,11 +671,10 @@ export class TradingEngine {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pair,
-          news: news.slice(0, 10),
+          news,
           marketData,
           assetType: isStock ? 'stock' : 'crypto',
-          technicals: technicals ?? null,
-          worldContext: worldContext ?? null, // Global market context from World Monitor
+          technicals,
         }),
       });
 
@@ -732,8 +726,7 @@ export class TradingEngine {
       // 1h data unavailable — proceed without MTF filter
     }
 
-    // Fetch World Monitor news for fundamental analysis
-    const news = await this.fetchWorldMonitorNews();
+    const verifiedEvents = await getVerifiedMarketEvents(pair);
 
     // Get AI sentiment analysis — pass technicals so AI has full context
     let aiAnalysis = null;
@@ -749,29 +742,9 @@ export class TradingEngine {
         : '0.00',
     };
 
-    // Get World Monitor global context for AI analysis
-    let worldContext: string | undefined;
-    let worldMonitorData: Awaited<ReturnType<typeof getWorldMonitorSummary>> | null = null;
-    try {
-      worldMonitorData = await getWorldMonitorSummary();
-      worldContext = await getMarketContextForAI();
-      
-      // Log geopolitical risk if elevated
-      if (worldMonitorData.geopoliticalRisk.level !== 'low') {
-        logActivity.warning(`🌍 Geopolitical Risk: ${worldMonitorData.geopoliticalRisk.level.toUpperCase()} (${worldMonitorData.geopoliticalRisk.score}/100) | ${worldMonitorData.geopoliticalRisk.marketImpact}`);
-      }
-      
-      // Log commodity prices impact
-      const oil = worldMonitorData.commodities.find(c => c.name.includes('Oil'));
-      if (oil && Math.abs(oil.changePercent) > 2) {
-        logActivity.info(`🛢️ Oil ${oil.changePercent > 0 ? 'up' : 'down'} ${Math.abs(oil.changePercent).toFixed(1)}% - may impact energy sector`);
-      }
-    } catch (e) {
-      // World Monitor data is optional enhancement
+    if (verifiedEvents.length > 0) {
+      aiAnalysis = await this.getAISentimentAnalysis(pair, eventNewsInput(verifiedEvents), marketData, technicalsForAI);
     }
-
-    // Always call AI analysis with full context
-    aiAnalysis = await this.getAISentimentAnalysis(pair, news, marketData, technicalsForAI, worldContext);
     if (aiAnalysis) {
       logActivity.info(`🤖 AI Sentiment for ${pair}: ${aiAnalysis.sentiment} | Signal: ${aiAnalysis.signal} | Confidence: ${aiAnalysis.confidence}%`);
     }
@@ -791,11 +764,11 @@ export class TradingEngine {
       // Hard blocks — override everything
       if (!vix.tradingAllowed) {
         logActivity.warning(`🚫 ${pair}: VIX ${vix.value.toFixed(1)} too high — trading blocked`);
-        return { pair, action: 'hold', confidence: 0, entryPrice: currentPrice, stopLoss: currentPrice, takeProfit: currentPrice, positionSize: 0, reasoning: vix.interpretation, technicalSignals, timestamp: Date.now() };
+        return { pair, action: 'hold', confidence: 0, entryPrice: currentPrice, stopLoss: currentPrice, takeProfit: currentPrice, positionSize: 0, reasoning: vix.interpretation, technicalSignals, timestamp: Date.now(), verifiedEvents };
       }
       if (!earnings.tradingAllowed) {
         logActivity.warning(`🚫 ${pair}: ${earnings.interpretation}`);
-        return { pair, action: 'hold', confidence: 0, entryPrice: currentPrice, stopLoss: currentPrice, takeProfit: currentPrice, positionSize: 0, reasoning: earnings.interpretation, technicalSignals, timestamp: Date.now() };
+        return { pair, action: 'hold', confidence: 0, entryPrice: currentPrice, stopLoss: currentPrice, takeProfit: currentPrice, positionSize: 0, reasoning: earnings.interpretation, technicalSignals, timestamp: Date.now(), verifiedEvents };
       }
       // SPY downtrend: block new BUY signals — only allow sells/holds
       if (spyTrend.trend === 'downtrend') {
@@ -985,6 +958,7 @@ export class TradingEngine {
       technicalSignals,
       timestamp: Date.now(),
       marketSentiment,
+      verifiedEvents,
     };
   }
 
@@ -1297,7 +1271,7 @@ export class TradingEngine {
           : '0.00',
       };
 
-      const news = await this.fetchWorldMonitorNews();
+      const news = eventNewsInput(await getVerifiedMarketEvents(position.pair));
       const aiAnalysis = await this.getAISentimentAnalysis(
         position.pair,
         news,

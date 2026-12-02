@@ -5,6 +5,7 @@
 
 import { TIMEOUTS } from '@/lib/timeouts';
 import { createLogger } from '@/lib/logger';
+import { fetchYahooQuote } from '@/lib/yahoo-quote';
 
 const log = createLogger('worldmonitor');
 
@@ -19,6 +20,7 @@ export interface CommodityQuote {
   change: number;
   changePercent: number;
   currency: string;
+  timestamp?: string | null;
 }
 
 export interface GlobalIndex {
@@ -28,6 +30,7 @@ export interface GlobalIndex {
   price: number;
   change: number;
   changePercent: number;
+  timestamp?: string | null;
 }
 
 export interface ConflictEvent {
@@ -41,8 +44,9 @@ export interface ConflictEvent {
 }
 
 export interface GeopoliticalRisk {
-  level: 'low' | 'medium' | 'high' | 'extreme';
-  score: number; // 0-100
+  level: 'low' | 'medium' | 'high' | 'extreme' | 'unavailable';
+  score: number | null;
+  headlineCount: number;
   hotspots: string[];
   marketImpact: string;
   affectedSectors: string[];
@@ -82,30 +86,17 @@ export async function fetchCommodityPrices(): Promise<CommodityQuote[]> {
     
     for (let i = 0; i < symbols.length; i++) {
       try {
-        const res = await fetch(
-          `https://query1.finance.yahoo.com/v8/finance/chart/${symbols[i]}?interval=1d&range=2d`,
-          { 
-            headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(TIMEOUTS.TICKER_MS),
-          }
-        );
-        
-        if (res.ok) {
-          const data = await res.json();
-          const meta = data?.chart?.result?.[0]?.meta;
-          if (meta?.regularMarketPrice) {
-            const price = meta.regularMarketPrice;
-            const prevClose = meta.chartPreviousClose || price;
-            quotes.push({
-              symbol: symbols[i],
-              name: names[i],
-              price,
-              change: price - prevClose,
-              changePercent: ((price - prevClose) / prevClose) * 100,
-              currency: 'USD',
-            });
-          }
-        }
+        const quote = await fetchYahooQuote(symbols[i]);
+        if (!quote || quote.change === null || quote.changePercent === null) continue;
+        quotes.push({
+          symbol: symbols[i],
+          name: names[i],
+          price: quote.price,
+          change: quote.change,
+          changePercent: quote.changePercent,
+          currency: quote.currency ?? 'USD',
+          timestamp: quote.timestamp,
+        });
       } catch {
         // Skip failed symbols
       }
@@ -137,28 +128,15 @@ export async function fetchGlobalIndices(): Promise<GlobalIndex[]> {
     
     for (const idx of indices) {
       try {
-        const res = await fetch(
-          `https://query1.finance.yahoo.com/v8/finance/chart/${idx.symbol}?interval=1d&range=2d`,
-          { 
-            headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(TIMEOUTS.TICKER_MS),
-          }
-        );
-        
-        if (res.ok) {
-          const data = await res.json();
-          const meta = data?.chart?.result?.[0]?.meta;
-          if (meta?.regularMarketPrice) {
-            const price = meta.regularMarketPrice;
-            const prevClose = meta.chartPreviousClose || price;
-            results.push({
-              ...idx,
-              price,
-              change: price - prevClose,
-              changePercent: ((price - prevClose) / prevClose) * 100,
-            });
-          }
-        }
+        const quote = await fetchYahooQuote(idx.symbol);
+        if (!quote || quote.change === null || quote.changePercent === null) continue;
+        results.push({
+          ...idx,
+          price: quote.price,
+          change: quote.change,
+          changePercent: quote.changePercent,
+          timestamp: quote.timestamp,
+        });
       } catch {
         // Skip failed indices
       }
@@ -183,7 +161,9 @@ export async function fetchBreakingNews(limit = 10): Promise<string[]> {
     
     if (res.ok) {
       const data = await res.json();
-      return (data.news || []).map((n: any) => `[${n.source}] ${n.title}`);
+      if (data.success && !data.note && Array.isArray(data.news)) {
+        return data.news.map((n: { source: string; title: string }) => `[${n.source}] ${n.title}`);
+      }
     }
     
     return [];
@@ -193,88 +173,50 @@ export async function fetchBreakingNews(limit = 10): Promise<string[]> {
 }
 
 /**
- * Calculate geopolitical risk score based on conflict data
+ * Estimate geopolitical risk from publisher headline keywords.
  */
-export async function calculateGeopoliticalRisk(): Promise<GeopoliticalRisk> {
-  try {
-    // Fetch recent news and look for geopolitical keywords
-    const news = await fetchBreakingNews(30);
-    
-    const riskKeywords = {
-      extreme: ['war', 'invasion', 'nuclear', 'missile strike', 'declaration of war'],
-      high: ['sanctions', 'military buildup', 'conflict escalation', 'embargo', 'coup'],
-      medium: ['tensions', 'diplomatic crisis', 'protests', 'civil unrest', 'trade dispute'],
-    };
-    
-    let score = 20; // Base score
-    const hotspots: string[] = [];
-    const affectedSectors: string[] = [];
-    
-    const newsText = news.join(' ').toLowerCase();
-    
-    // Check for risk keywords
-    for (const keyword of riskKeywords.extreme) {
-      if (newsText.includes(keyword)) {
-        score += 25;
-        hotspots.push(keyword);
-      }
-    }
-    
-    for (const keyword of riskKeywords.high) {
-      if (newsText.includes(keyword)) {
-        score += 15;
-        hotspots.push(keyword);
-      }
-    }
-    
-    for (const keyword of riskKeywords.medium) {
-      if (newsText.includes(keyword)) {
-        score += 8;
-      }
-    }
-    
-    // Check for region-specific risks
-    const regions = ['middle east', 'ukraine', 'russia', 'china', 'taiwan', 'iran', 'israel', 'gaza'];
-    for (const region of regions) {
-      if (newsText.includes(region)) {
-        hotspots.push(region);
-        if (['oil', 'energy', 'crude'].some(k => newsText.includes(k))) {
-          affectedSectors.push('Energy');
-        }
-        if (['chip', 'semiconductor', 'tech'].some(k => newsText.includes(k))) {
-          affectedSectors.push('Technology');
-        }
-      }
-    }
-    
-    score = Math.min(100, score);
-    
-    const level = score >= 75 ? 'extreme' : score >= 50 ? 'high' : score >= 30 ? 'medium' : 'low';
-    
-    const impacts: Record<string, string> = {
-      extreme: 'Severe market volatility expected. Consider reducing exposure.',
-      high: 'Elevated risk. Monitor positions closely, consider hedging.',
-      medium: 'Moderate uncertainty. Stay informed on developments.',
-      low: 'Stable geopolitical environment for markets.',
-    };
-    
+export async function calculateGeopoliticalRisk(news?: string[]): Promise<GeopoliticalRisk> {
+  const headlines = news ?? await fetchBreakingNews(30);
+  if (headlines.length === 0) {
     return {
-      level,
-      score,
-      hotspots: [...new Set(hotspots)].slice(0, 5),
-      marketImpact: impacts[level],
-      affectedSectors: [...new Set(affectedSectors)],
-    };
-  } catch (error) {
-    log.error('Failed to calculate geopolitical risk', { error: String(error) });
-    return {
-      level: 'low',
-      score: 20,
+      level: 'unavailable',
+      score: null,
+      headlineCount: 0,
       hotspots: [],
-      marketImpact: 'Unable to assess geopolitical risk',
+      marketImpact: 'No dated publisher headlines available.',
       affectedSectors: [],
     };
   }
+
+  const headlineText = headlines.join('\n');
+  const hasTerm = (term: string) => new RegExp(`\\b${term}\\b`, 'i').test(headlineText);
+  const extreme = ['war', 'invasion', 'nuclear', 'missile strike', 'declaration of war'].filter(hasTerm);
+  const high = ['sanctions', 'military buildup', 'conflict escalation', 'embargo', 'coup'].filter(hasTerm);
+  const medium = ['tensions', 'diplomatic crisis', 'protests', 'civil unrest', 'trade dispute'].filter(hasTerm);
+  const regions = ['middle east', 'ukraine', 'russia', 'china', 'taiwan', 'iran', 'israel', 'gaza'].filter(hasTerm);
+  const score = Math.min(100, 20 + extreme.length * 25 + high.length * 15 + medium.length * 8);
+  const level = score >= 75 ? 'extreme' : score >= 50 ? 'high' : score >= 30 ? 'medium' : 'low';
+  const impacts = {
+    extreme: 'The sampled headlines matched many weighted geopolitical terms.',
+    high: 'The sampled headlines matched elevated geopolitical risk terms.',
+    medium: 'The sampled headlines matched some geopolitical risk terms.',
+    low: 'The sampled headlines matched few or no geopolitical risk terms.',
+  };
+
+  const affectedSectors: string[] = [];
+  if (regions.length > 0) {
+    if (['oil', 'energy', 'crude'].some(hasTerm)) affectedSectors.push('Energy');
+    if (['chip', 'semiconductor', 'tech'].some(hasTerm)) affectedSectors.push('Technology');
+  }
+
+  return {
+    level,
+    score,
+    headlineCount: headlines.length,
+    hotspots: [...extreme, ...high, ...regions].slice(0, 5),
+    marketImpact: impacts[level],
+    affectedSectors,
+  };
 }
 
 /**
@@ -306,13 +248,14 @@ export async function fetchEnergyData(): Promise<EnergyData> {
  * Get complete World Monitor summary for trading analysis
  */
 export async function getWorldMonitorSummary(): Promise<WorldMonitorSummary> {
-  const [commodities, globalIndices, geopoliticalRisk, energy, breakingNews] = await Promise.all([
+  const [commodities, globalIndices, energy, headlines] = await Promise.all([
     fetchCommodityPrices(),
     fetchGlobalIndices(),
-    calculateGeopoliticalRisk(),
     fetchEnergyData(),
-    fetchBreakingNews(5),
+    fetchBreakingNews(30),
   ]);
+  const geopoliticalRisk = await calculateGeopoliticalRisk(headlines);
+  const breakingNews = headlines.slice(0, 5);
   
   // Extract market movers from news
   const marketMovers = breakingNews
@@ -339,37 +282,39 @@ export async function getWorldMonitorSummary(): Promise<WorldMonitorSummary> {
 /**
  * Get market context string for AI analysis
  */
-export async function getMarketContextForAI(): Promise<string> {
-  const summary = await getWorldMonitorSummary();
+export async function getMarketContextForAI(snapshot?: WorldMonitorSummary): Promise<string> {
+  const summary = snapshot ?? await getWorldMonitorSummary();
   
   let context = `GLOBAL MARKET CONTEXT (${new Date().toUTCString()}):\n\n`;
   
   // Global Indices
   if (summary.globalIndices.length > 0) {
-    context += `GLOBAL INDICES:\n`;
+    context += `GLOBAL INDICES (Yahoo Finance, regular-session snapshots):\n`;
     for (const idx of summary.globalIndices) {
       const arrow = idx.changePercent >= 0 ? '▲' : '▼';
-      context += `  ${idx.name} (${idx.region}): ${idx.price.toLocaleString()} ${arrow} ${Math.abs(idx.changePercent).toFixed(2)}%\n`;
+      context += `  ${idx.name} (${idx.region}): ${idx.price.toLocaleString()} ${arrow} ${Math.abs(idx.changePercent).toFixed(2)}% vs. prior close (as of ${idx.timestamp ?? 'unknown'})\n`;
     }
     context += '\n';
   }
   
   // Commodities
   if (summary.commodities.length > 0) {
-    context += `COMMODITIES:\n`;
+    context += `COMMODITIES (Yahoo Finance, regular-session snapshots):\n`;
     for (const c of summary.commodities) {
       const arrow = c.changePercent >= 0 ? '▲' : '▼';
-      context += `  ${c.name}: $${c.price.toFixed(2)} ${arrow} ${Math.abs(c.changePercent).toFixed(2)}%\n`;
+      context += `  ${c.name}: ${c.currency} ${c.price.toFixed(2)} ${arrow} ${Math.abs(c.changePercent).toFixed(2)}% vs. prior close (as of ${c.timestamp ?? 'unknown'})\n`;
     }
     context += '\n';
   }
   
-  // Geopolitical Risk
-  context += `GEOPOLITICAL RISK: ${summary.geopoliticalRisk.level.toUpperCase()} (Score: ${summary.geopoliticalRisk.score}/100)\n`;
-  if (summary.geopoliticalRisk.hotspots.length > 0) {
-    context += `  Hotspots: ${summary.geopoliticalRisk.hotspots.join(', ')}\n`;
+  const risk = summary.geopoliticalRisk;
+  context += 'GEOPOLITICAL ESTIMATE (Trading Desk headline keywords): ';
+  context += risk.score === null
+    ? 'Unavailable. No dated publisher headlines.\n\n'
+    : `${risk.level.toUpperCase()} (${risk.score}/100, based on ${risk.headlineCount} headlines)\n\n`;
+  if (risk.hotspots.length > 0) {
+    context += `  Matched terms: ${risk.hotspots.join(', ')}\n\n`;
   }
-  context += `  Impact: ${summary.geopoliticalRisk.marketImpact}\n\n`;
   
   // Breaking News
   if (summary.breakingNews.length > 0) {

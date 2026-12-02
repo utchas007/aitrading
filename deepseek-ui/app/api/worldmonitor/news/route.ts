@@ -7,9 +7,7 @@ const log = createLogger('api/worldmonitor/news');
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+const RSS_REQUEST_TIMEOUT_MS = 4000;
 
 interface NewsItem {
   title: string;
@@ -50,14 +48,14 @@ function parseRssXml(xml: string, sourceName: string): NewsItem[] {
     const pubDateStr = isAtom
       ? (extractTag(block, 'published') || extractTag(block, 'updated'))
       : extractTag(block, 'pubDate');
-    const parsedDate = pubDateStr ? new Date(pubDateStr) : new Date();
-    const pubDate = Number.isNaN(parsedDate.getTime()) ? new Date().toISOString() : parsedDate.toISOString();
+    const parsedDate = new Date(pubDateStr);
+    if (Number.isNaN(parsedDate.getTime())) continue;
     
     items.push({
       title,
       description,
       link,
-      pubDate,
+      pubDate: parsedDate.toISOString(),
       source: sourceName,
       category: 'finance',
     });
@@ -90,95 +88,44 @@ function decodeXmlEntities(s: string): string {
 
 export async function GET(req: NextRequest) {
   return withCorrelation(req, async () => {
-  try {
-    const { searchParams } = new URL(req.url);
+    const { searchParams } = req.nextUrl;
     const category = searchParams.get('category') || 'markets';
-    const limit = parseInt(searchParams.get('limit') || '50');
+    const requestedLimit = Number.parseInt(searchParams.get('limit') || '50', 10);
+    const limit = Number.isFinite(requestedLimit) && requestedLimit >= 0 ? requestedLimit : 50;
 
-    // Fetch financial news directly from RSS feeds
-    // Using the same feeds World Monitor uses for finance variant
     const financeFeeds = [
       { name: 'CNBC', url: 'https://www.cnbc.com/id/100003114/device/rss/rss.html' },
-      { name: 'Yahoo Finance', url: 'https://finance.yahoo.com/rss/topstories' },
+      { name: 'Yahoo Finance', url: 'https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC&region=US&lang=en-US' },
       { name: 'Financial Times', url: 'https://www.ft.com/rss/home' },
       { name: 'MarketWatch', url: 'https://www.marketwatch.com/rss/topstories' },
     ];
 
-    const allNews: NewsItem[] = [];
-
-    // Fetch from each feed
-    for (const feed of financeFeeds) {
+    const feedResults = await Promise.all(financeFeeds.map(async feed => {
       try {
         const response = await fetch(feed.url, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
             'Accept': 'application/rss+xml, application/xml, text/xml, */*',
           },
+          signal: AbortSignal.timeout(RSS_REQUEST_TIMEOUT_MS),
         });
-
-        if (response.ok) {
-          const xml = await response.text();
-          const items = parseRssXml(xml, feed.name);
-          allNews.push(...items);
-        }
+        if (response.ok) return parseRssXml(await response.text(), feed.name);
+        log.warn('Publisher RSS returned an error', { feed: feed.name, status: response.status });
       } catch (error) {
         log.warn('Failed to fetch RSS feed', { feed: feed.name, error: String(error) });
       }
-    }
+      return [];
+    }));
 
-    // Sort by date and limit
+    const allNews = feedResults.flat();
     allNews.sort((a, b) => new Date(b.pubDate).getTime() - new Date(a.pubDate).getTime());
-    const limitedNews = allNews.slice(0, limit);
-
-    if (limitedNews.length > 0) {
-      return NextResponse.json({
-        success: true,
-        news: limitedNews,
-        category,
-        count: limitedNews.length,
-      });
-    }
-
-    // If all feeds failed, use fallback
-    throw new Error('All RSS feeds failed');
-  } catch (error: unknown) {
-    log.warn('RSS feeds unavailable, using mock financial news', { error: getErrorMessage(error) });
-    
-    // Return mock data if worldmonitor is unavailable
-    const mockNews: NewsItem[] = [
-      {
-        title: 'Global Markets React to Economic Data',
-        description: 'Major indices show volatility as investors digest latest economic indicators',
-        link: 'https://example.com/news/1',
-        pubDate: new Date().toISOString(),
-        source: 'Financial Times',
-        category: 'markets',
-      },
-      {
-        title: 'Central Bank Announces Policy Decision',
-        description: 'Interest rate decision impacts currency markets',
-        link: 'https://example.com/news/2',
-        pubDate: new Date().toISOString(),
-        source: 'Reuters',
-        category: 'economy',
-      },
-      {
-        title: 'Geopolitical Tensions Affect Commodity Prices',
-        description: 'Oil and gold prices surge amid regional conflicts',
-        link: 'https://example.com/news/3',
-        pubDate: new Date().toISOString(),
-        source: 'Bloomberg',
-        category: 'commodities',
-      },
-    ];
-
+    const news = allNews.slice(0, limit);
     return NextResponse.json({
       success: true,
-      news: mockNews,
-      category: 'all',
-      count: mockNews.length,
-      note: 'Using mock data - worldmonitor API unavailable',
+      news,
+      category,
+      count: news.length,
+      note: allNews.length === 0 ? 'No dated headlines available from the publisher feeds' : undefined,
     });
-  }
   });
 }

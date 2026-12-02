@@ -65,6 +65,11 @@ vi.mock('../lib/worldmonitor-data', () => ({
   getMarketContextForAI: vi.fn().mockResolvedValue('No global context available.'),
 }));
 
+vi.mock('../lib/verified-market-events', async importOriginal => ({
+  ...await importOriginal<typeof import('../lib/verified-market-events')>(),
+  getVerifiedMarketEvents: vi.fn().mockResolvedValue([]),
+}));
+
 vi.mock('../lib/notify', () => ({
   saveNotification: vi.fn(),
 }));

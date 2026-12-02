@@ -18,7 +18,7 @@ import {
   getMarketSentiment, calculateEnhancedIndicators, calculatePositionSize,
   type SentimentSummary,
 } from '../market-intelligence';
-import { getWorldMonitorSummary, getMarketContextForAI } from '../worldmonitor-data';
+import { eventNewsInput, getVerifiedMarketEvents } from '../verified-market-events';
 import { logActivity } from '../activity-logger';
 import { createLogger } from '../logger';
 import {
@@ -121,7 +121,6 @@ async function getAISentimentAnalysis(
   news: unknown[],
   marketData: unknown,
   technicals: unknown,
-  worldContext: string | undefined,
   analyzeUrl: string,
 ): Promise<{ sentiment: string; signal: string; confidence: number; keyFactors?: string[]; recommendation?: string } | null> {
   try {
@@ -134,8 +133,7 @@ async function getAISentimentAnalysis(
         news: (news as unknown[]).slice(0, 10),
         marketData,
         assetType: isStock ? 'stock' : 'crypto',
-        technicals: technicals ?? null,
-        worldContext: worldContext ?? null,
+        technicals,
       }),
     });
     if (!response.ok) return null;
@@ -144,18 +142,6 @@ async function getAISentimentAnalysis(
   } catch {
     log.warn('AI sentiment analysis not available', { pair });
     return null;
-  }
-}
-
-/** Fetch World Monitor news — returns empty array on failure */
-async function fetchWorldMonitorNews(worldMonitorUrl: string): Promise<unknown[]> {
-  try {
-    const response = await fetch(`${worldMonitorUrl}/api/worldmonitor/news`);
-    if (!response.ok) return [];
-    const data = await response.json();
-    return (data.news as unknown[]) || [];
-  } catch {
-    return [];
   }
 }
 
@@ -198,7 +184,6 @@ export function generateReasoning(
  */
 export async function generateSignal(opts: GenerateSignalOptions): Promise<TradeSignal> {
   const { pair, marketData, availableCash, stopLossPercent, takeProfitPercent, analyzeUrl } = opts;
-  const worldMonitorUrl = process.env.WORLDMONITOR_URL || 'http://localhost:3000';
 
   const priceData = await getHistoricalPrices(pair, 1440);
 
@@ -214,7 +199,7 @@ export async function generateSignal(opts: GenerateSignalOptions): Promise<Trade
   const technicalSignals = analyzeTechnicalIndicators(priceData);
   const currentPrice = priceData[priceData.length - 1].close;
 
-  const news = await fetchWorldMonitorNews(worldMonitorUrl);
+  const news = eventNewsInput(await getVerifiedMarketEvents(pair));
 
   const technicalsForAI = {
     rsi:           technicalSignals.rsi,
@@ -229,29 +214,7 @@ export async function generateSignal(opts: GenerateSignalOptions): Promise<Trade
         : '0.00',
   };
 
-  // World Monitor context (optional — non-fatal)
-  let worldContext: string | undefined;
-  let worldMonitorData: Awaited<ReturnType<typeof getWorldMonitorSummary>> | null = null;
-  try {
-    worldMonitorData = await getWorldMonitorSummary();
-    worldContext = await getMarketContextForAI();
-    if (worldMonitorData.geopoliticalRisk.level !== 'low') {
-      logActivity.warning(
-        `🌍 Geopolitical Risk: ${worldMonitorData.geopoliticalRisk.level.toUpperCase()} ` +
-        `(${worldMonitorData.geopoliticalRisk.score}/100) | ${worldMonitorData.geopoliticalRisk.marketImpact}`,
-      );
-    }
-    const oil = worldMonitorData.commodities.find((c) => c.name.includes('Oil'));
-    if (oil && Math.abs(oil.changePercent) > 2) {
-      logActivity.info(
-        `🛢️ Oil ${oil.changePercent > 0 ? 'up' : 'down'} ${Math.abs(oil.changePercent).toFixed(1)}% - may impact energy sector`,
-      );
-    }
-  } catch {
-    // non-fatal
-  }
-
-  const aiAnalysis = await getAISentimentAnalysis(pair, news, marketData, technicalsForAI, worldContext, analyzeUrl);
+  const aiAnalysis = news.length ? await getAISentimentAnalysis(pair, news, marketData, technicalsForAI, analyzeUrl) : null;
   if (aiAnalysis) {
     logActivity.info(`🤖 AI Sentiment for ${pair}: ${aiAnalysis.sentiment} | Signal: ${aiAnalysis.signal} | Confidence: ${aiAnalysis.confidence}%`);
   }

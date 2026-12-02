@@ -155,6 +155,7 @@ export const tradingAnalysisSchema = z.object({
         description: z.string().max(2000).trim().transform(sanitizeText).default(''),
         source:      z.string().max(100).trim().default(''),
         pubDate:     z.string().max(100).trim().default(''),
+        link:        z.string().url().max(1000).optional(),
       }),
     )
     .max(50, 'Too many news items (max 50)'),
@@ -174,8 +175,8 @@ export const tradingAnalysisSchema = z.object({
     confidence:   z.number().min(0).max(100).optional(),
     price:        z.number().min(0).optional(),
     change:       z.string().max(20).optional(),
-  }).optional(),
-  worldContext: z.string().max(5000).optional(),
+  }).nullish(),
+  worldContext: z.string().max(5000).nullish(),
 });
 
 export type TradingAnalysisBody = z.infer<typeof tradingAnalysisSchema>;
