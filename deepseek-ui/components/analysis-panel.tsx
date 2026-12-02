@@ -2,6 +2,8 @@
 
 import { useState, useEffect } from "react";
 import { readJsonSafely } from "@/lib/safe-json";
+import type { SignalReview } from "@/lib/engine/signal-review";
+import { SignalReviewPanel } from "./signal-review-panel";
 
 interface Activity {
   id: string;
@@ -23,7 +25,8 @@ interface AnalysisData {
 export default function AnalysisPanel() {
   const [latestAnalysis, setLatestAnalysis] = useState<AnalysisData | null>(null);
   const [analysisHistory, setAnalysisHistory] = useState<AnalysisData[]>([]);
-  const [activities, setActivities] = useState<Activity[]>([]);
+  const [signalReviews, setSignalReviews] = useState<SignalReview[]>([]);
+  const [scanPauseReason, setScanPauseReason] = useState<string | null>(null);
   const [tradingMode, setTradingMode] = useState<{ autoExecute: boolean; isRunning: boolean } | null>(null);
 
   // Fetch bot activities and parse for analysis data
@@ -34,6 +37,8 @@ export default function AnalysisPanel() {
         const data = await readJsonSafely<any>(res, 'trading engine');
         
         if (data.success) {
+          setSignalReviews(Array.isArray(data.status?.signalReviews) ? data.status.signalReviews : []);
+          setScanPauseReason(data.status?.scanPauseReason ?? null);
           // Update trading mode status
           if (data.status && data.status.config) {
             setTradingMode({
@@ -43,8 +48,6 @@ export default function AnalysisPanel() {
           }
           
           if (data.activities) {
-            setActivities(data.activities);
-            
             // Parse activities to extract analysis data
             const analyses: AnalysisData[] = [];
             let currentAnalysis: Partial<AnalysisData> = {};
@@ -118,6 +121,16 @@ export default function AnalysisPanel() {
     const interval = setInterval(fetchActivities, 3000); // Update every 3 seconds
     return () => clearInterval(interval);
   }, []);
+
+  if (signalReviews.length > 0 || scanPauseReason) {
+    return (
+      <SignalReviewPanel
+        reviews={signalReviews}
+        pauseReason={tradingMode?.isRunning === false ? "Scanner stopped" : scanPauseReason}
+        autoExecute={tradingMode?.autoExecute}
+      />
+    );
+  }
 
   const getSignalColor = (action: string) => {
     if (action === 'BUY') return '#00ff9f';

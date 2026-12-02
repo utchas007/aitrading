@@ -18,7 +18,7 @@ import {
   getMarketSentiment, calculateEnhancedIndicators, calculatePositionSize,
   type SentimentSummary,
 } from '../market-intelligence';
-import { eventNewsInput, getVerifiedMarketEvents } from '../verified-market-events';
+import { eventNewsInput, getVerifiedMarketEvents, hasVerifiedCatalyst } from '../verified-market-events';
 import { confirmsMacdMomentum, scoreEntrySetup } from './entry-score';
 import { logActivity } from '../activity-logger';
 import { createLogger } from '../logger';
@@ -199,7 +199,8 @@ export async function generateSignal(opts: GenerateSignalOptions): Promise<Trade
   const technicalSignals = analyzeTechnicalIndicators(priceData);
   const currentPrice = priceData[priceData.length - 1].close;
 
-  const news = eventNewsInput(await getVerifiedMarketEvents(pair));
+  const verifiedEvents = await getVerifiedMarketEvents(pair);
+  const news = hasVerifiedCatalyst(verifiedEvents, pair, Date.now()) ? eventNewsInput(verifiedEvents) : [];
 
   const technicalsForAI = {
     rsi:           technicalSignals.rsi,

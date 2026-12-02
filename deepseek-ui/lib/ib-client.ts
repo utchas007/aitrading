@@ -35,6 +35,8 @@ export interface IBTicker {
   volume: number | null;
   halted: number | null;
   timestamp: string;
+  quote_timestamp?: string | null;
+  market_data_type?: number | null;
 }
 
 export interface IBOHLCBar {
